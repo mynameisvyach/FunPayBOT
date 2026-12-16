@@ -12,7 +12,7 @@ def launch():
     from funpay_bot.metadata import LOG
 
     try:
-        if not any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        if sys.stdout is not None and not any(arg in ("-h", "--help") for arg in sys.argv[1:]):
             print_banner(VERSION)
         main()
     except KeyboardInterrupt:

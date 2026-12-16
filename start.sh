@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 cd -- "$(dirname -- "$0")"
 if [[ ! -x .venv/bin/python ]]; then
   PYTHON_BIN="${PYTHON_BIN:-python3}"

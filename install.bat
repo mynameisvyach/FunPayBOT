@@ -11,4 +11,6 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 :launch
 ".venv\Scripts\python.exe" main.py --install %*
-exit /b %errorlevel%
+set "BOT_EXIT=%errorlevel%"
+if not defined FUNPAY_QUICK_INSTALL pause
+exit /b %BOT_EXIT%

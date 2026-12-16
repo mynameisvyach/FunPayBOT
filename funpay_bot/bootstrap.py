@@ -410,6 +410,37 @@ def provider_configuration_issues(module, parser):
     return module.Plugin.PROVIDER.configuration_issues(parser["Provider"])
 
 
+FIELD_HELP = {
+    ("Telegram", "token"): (
+        "Токен Telegram-бота",
+        "Откройте @BotFather в Telegram. Для нового бота отправьте /newbot "
+        "и выберите имя и username. Для существующего откройте /mybots → API Token. "
+        "Вставьте токен целиком, включая двоеточие.",
+    ),
+    ("Telegram", "group_id"): (
+        "ID группы с темами",
+        "Включите темы в супергруппе. Дайте боту права администратора на управление "
+        "темами, закрепление и удаление сообщений. Введите отрицательный числовой "
+        "ID группы. Для ссылки t.me/c/123456/7 введите -100123456: к первому числу добавьте слева -100.",
+    ),
+    ("Telegram", "owner_id"): (
+        "Ваш личный ID в Telegram",
+        "Укажите положительный числовой ID владельца. Этот пользователь сможет "
+        "управлять ботом. Имя @username и номер телефона не подходят.",
+    ),
+    ("FunPay", "golden_key"): (
+        "Ключ аккаунта FunPay",
+        "Введите свой golden_key. Он даёт доступ к аккаунту. "
+        "Храните его только в локальной конфигурации и никому не отправляйте.",
+    ),
+    ("FunPay", "user_agent"): (
+        "User-Agent браузера",
+        "Вставьте полную строку User-Agent вашего браузера, обычно она начинается "
+        "с Mozilla/5.0. В Chrome её можно посмотреть на странице chrome://version.",
+    ),
+}
+
+
 def installer(cfg, issues=None):
     """Запрашивает только неверные поля, сохраняя корректно настроенные доступы."""
     print("Настройка конфигурации. Заполненные корректные поля сохраняются.")
@@ -432,7 +463,12 @@ def installer(cfg, issues=None):
                 changed = True
                 break
             label = issue.get("label", section + "." + key)
-            print("Требует настройки: " + label + " — " + issue["reason"])
+            label, hint = FIELD_HELP.get((section, key), (label, issue["reason"]))
+            print(f"\n{label}\n{hint}")
+            if issue.get("secret"):
+                if not sys.stdin.isatty():
+                    raise StartupError("Для ввода секретов откройте интерактивный терминал.")
+                print("Ввод скрыт. Вставьте значение и нажмите Enter.")
             read = getpass.getpass if issue.get("secret") else input
             value = read(label + ": ").strip()
             if not value and key != "proxy":
@@ -534,6 +570,12 @@ def main():
         installer(cfg, issues)
     cfg.validate(telegram=True)
     install_api()
+    if args.install and args.config.resolve() == (ROOT / "config.json").resolve():
+        from .service import install_service
+
+        guard.file.close()
+        install_service()
+        return
     directory = cfg.path.parent / "data"
     setup_logs(cfg, directory)
     state = State(directory / "state.json")
