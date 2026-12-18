@@ -18,8 +18,8 @@ def systemd():
     return ["systemctl"] + ([] if system else ["--user"]), directory / NAME
 
 
-def unit_text(system):
-    root = str(ROOT)
+def unit_text(system, directory=None):
+    root = str(directory or ROOT)
     if any(c in root for c in '\n\r"\\$'):
         raise ValueError("Перенесите проект в каталог без специальных символов")
     path = root.replace("%", "%%")

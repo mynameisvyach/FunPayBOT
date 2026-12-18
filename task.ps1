@@ -1,11 +1,23 @@
-﻿param([ValidateSet('Install','Remove','Enable','Disable')]$Mode = 'Install')
+﻿param([ValidateSet('Install','Remove','Enable','Disable','Status','Stop','Start')]$Mode = 'Install', [string]$BotRoot = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent()
 $name = "FunPayBOT-$($user.User.Value)"
-$exe = Join-Path $PSScriptRoot '.venv\Scripts\pythonw.exe'
+$exe = Join-Path $BotRoot '.venv\Scripts\pythonw.exe'
 $task = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $name
 if ($task -and ($task.Actions.Execute -ne $exe -or $task.Description -ne 'FunPayBOT managed task')) {
     throw 'Имя задачи занято другой установкой.'
+}
+if ($Mode -eq 'Status') {
+    if (!$task) { 'absent' } elseif ($task.State -eq 'Running') { 'running' } else { 'stopped' }
+    return
+}
+if ($Mode -eq 'Stop') {
+    Stop-ScheduledTask -InputObject $task
+    return
+}
+if ($Mode -eq 'Start') {
+    Start-ScheduledTask -InputObject $task
+    return
 }
 if ($Mode -eq 'Remove') {
     if ($task) {

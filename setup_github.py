@@ -1,4 +1,4 @@
-"""Download a clean copy. Run with Python 3.11+ in an interactive terminal."""
+"""Install or update the home-directory copy. Run with Python 3.11+ in an interactive terminal."""
 
 import hashlib
 import io
@@ -22,10 +22,9 @@ def install():
         if not Path("/run/systemd/system").is_dir():
             sys.exit("Для службы нужен systemd. Для ручного запуска используйте bash start.sh.")
     dest = Path.home() / "FunPayBOT"
-    if dest.exists() or dest.is_symlink():
-        sys.exit(f"{dest} уже существует. Для повторной настройки запустите install.sh "
-                 "или install.bat из этой папки. Для чистой установки переименуйте папку.")
-    print("Скачиваю FunPayBOT с GitHub…")
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        sys.exit(f"Путь {dest} занят файлом или ссылкой.")
+    print("Скачиваю FunPayBOT с GitHub…", flush=True)
     with urllib.request.urlopen(URL, timeout=90) as response:
         payload = response.read()
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
@@ -38,6 +37,12 @@ def install():
             and p.name != "config.json" and p.relative_to(source).parts[0] not in {"data", "plugins"}
         }
         (source / ".funpay-install").write_text(json.dumps(files), encoding="utf-8")
+        if dest.exists():
+            result = subprocess.run(
+                [sys.executable, "-B", str(source / "update_bot.py"), str(dest)],
+                cwd=source,
+            )
+            sys.exit(result.returncode)
         source.rename(dest)
     print(f"Папка установки: {dest}")
     command = ["cmd.exe", "/d", "/c", "install.bat"] if os.name == "nt" else ["bash", "install.sh"]
