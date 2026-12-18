@@ -271,6 +271,7 @@ def configuration_issues(cfg):
         add("General", "timezone", "неизвестный часовой пояс, например Europe/Moscow")
     numeric = {
         ("FunPay", "poll_seconds"): (3, None),
+        ("AutoRaise", "interval_seconds"): (0, sys.float_info.max),
         ("AutoWithdraw", "minimum"): (0, None),
         ("AutoWithdraw", "reserve"): (0, None),
         ("AutoWithdraw", "interval_seconds"): (60, None),

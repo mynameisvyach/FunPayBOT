@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import logging
+import math
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -115,9 +117,69 @@ class SchedulerMixin:
         )
         await self.notification_outbox_tick(time.time())
 
+    async def auto_raise_tick(self, now):
+        data = self.state.d
+        if now < data.get("raise_scan", 0):
+            return
+        data["raise_scan"] = now + 60
+        self.state.save()
+        try:
+            categories = await self.fp.categories()
+        except Exception as error:
+            LOG.warning("Автоподнятие: категории недоступны (%s)", type(error).__name__)
+            return
+        if not categories:
+            LOG.info("Автоподнятие: нет доступных категорий")
+        for category in categories:
+            key = str(category)
+            if now < data["raise_due"].get(key, 0):
+                continue
+            LOG.info("Автоподнятие: категория %s, попытка", category)
+            failure = None
+            try:
+                wait = await self.fp.raise_lots(category)
+            except Exception as error:
+                # FunPayClient logs the underlying exception or rate limit.
+                failure = type(error).__name__
+                wait = getattr(error, "wait_time", None)
+            try:
+                delay = float(wait)
+                if not math.isfinite(delay) or delay <= 0:
+                    raise ValueError
+                source = "FunPay"
+            except (TypeError, ValueError, OverflowError):
+                if failure:
+                    delay, source = 300, "повтор после ошибки"
+                else:
+                    delay = self.cfg.number("AutoRaise", "interval_seconds", 3600)
+                    source = "конфигурация"
+            delay = max(60, delay)
+            # Record the platform cooldown before attempting Telegram delivery.
+            data["raise_due"][key] = time.time() + delay
+            self.state.save()
+            LOG.log(
+                logging.WARNING if failure else logging.INFO,
+                "Автоподнятие: категория %s, %s, интервал %g с (%s)",
+                category, failure or "лоты подняты", delay, source,
+            )
+            if failure:
+                continue
+            try:
+                await self.notify("auto_raise", f"⬆️ Лоты категории {category} подняты.")
+            except Exception as error:
+                delivery_error = type(error).__name__
+            else:
+                continue
+            LOG.warning(
+                "Автоподнятие: категория %s, сбой уведомления Telegram (%s)",
+                category, delivery_error,
+            )
+
     async def tick(self):
         async with self.lock:
             now = time.time()
+            if self.cfg.flag("SellerStatus", "online") and self.cfg.flag("AutoRaise"):
+                await self.auto_raise_tick(now)
             await self.flush_order_cards()
             await self.release_tick()
             await self.flush_order_cards()
@@ -190,35 +252,6 @@ class SchedulerMixin:
                             key,
                         )
                     self.state.d["jobs"].pop(key, None)
-                    self.state.save()
-                if self.cfg.flag("AutoRaise") and now >= self.state.d.get(
-                    "raise_scan", 0
-                ):
-                    # Не опрашиваем профиль каждые две секунды при временном сбое.
-                    self.state.d["raise_scan"] = now + 60
-                    self.state.save()
-                    for category in await self.fp.categories():
-                        if now < self.state.d["raise_due"].get(str(category), 0):
-                            continue
-                        try:
-                            wait = await self.fp.raise_lots(category)
-                            await self.notify(
-                                "auto_raise", f"⬆️ Лоты категории {category} подняты."
-                            )
-                        except Exception as e:
-                            wait = getattr(e, "wait_time", None) or 300
-                            # FunPayClient уже зарегистрировал ошибку с её исходным контекстом.
-                        self.state.d["raise_due"][str(category)] = now + max(
-                            60,
-                            float(
-                                wait
-                                or self.cfg.number(
-                                    "AutoRaise", "interval_seconds", 3600
-                                )
-                            ),
-                        )
-                        self.state.save()
-                    self.state.d["raise_scan"] = now + 60
                     self.state.save()
             first_rates = not self.rates_created and not getattr(
                 self, "rates_startup_attempted", False
