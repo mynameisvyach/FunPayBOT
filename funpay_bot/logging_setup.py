@@ -276,7 +276,6 @@ class Redactor(logging.Formatter):
             return "\n" + "=" * 72
         # API exceptions may include raw headers/body/HTML; log only their short form.
         # Use its short description while retaining the stack and HTTP status.
-        from .framework import PLUGIN_SECRET_FIELDS
 
         record = copy.copy(record)
         record.source = event_source(record)
@@ -297,7 +296,11 @@ class Redactor(logging.Formatter):
                 if isinstance(record.args, dict)
                 else tuple(safe(v) for v in record.args)
             )
-        value = super().format(record)
+        return self.redact(super().format(record))
+
+    def redact(self, value):
+        from .framework import PLUGIN_SECRET_FIELDS
+
         secrets_to_hide = [
             self.cfg.get(section, key)
             for section, key in [

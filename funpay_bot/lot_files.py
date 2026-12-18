@@ -120,10 +120,18 @@ def build_series(template, field, quantities, *, scale_price=True, rules=None):
                 ("fields[summary]", "fields[desc]", "fields[payment_msg]")
             ):
                 text = str(value).replace("{quantity}", str(quantity))
-                if key.startswith("fields[summary]") and base > 0:
+                if (
+                    key.startswith("fields[summary]")
+                    and base > 0
+                    and "{quantity}" not in str(value)
+                ):
                     text = re.sub(
-                        r"(?<!\d)" + re.escape(str(int(base))) + r"(?!\d)",
-                        str(quantity),
+                        r"(?<![0-9])[0-9]+(?:[.,][0-9]+)?(?![0-9])",
+                        lambda m: (
+                            str(quantity)
+                            if Decimal(m[0].replace(",", ".")) == base
+                            else m[0]
+                        ),
                         text,
                     )
                 row["fields"][key] = text
@@ -145,6 +153,15 @@ def build_series(template, field, quantities, *, scale_price=True, rules=None):
 
 def validate_form_values(row, rules):
     """Проверяет ограничения свежей формы; неизвестные серверные квоты не выдумывает."""
+    for key, rule in rules.items():
+        if (
+            rule.get("required")
+            and key not in row["fields"]
+            and (key.startswith("fields[") or key in {"price", "amount"})
+            and key != "fields[images]"
+            and rule.get("type") != "hidden"
+        ):
+            raise ValueError("Не заполнено обязательное поле: " + key)
     for key, value in row["fields"].items():
         rule = rules.get(key)
         if not rule:

@@ -60,7 +60,14 @@ def settings_payload(parser):
                 )
             except (ValueError, TypeError):
                 typed = value
-            values[key.lower()] = lowercase_schema(typed)
+            if key.lower() in {"items", "commands", "lot_greetings"} and isinstance(
+                typed, dict
+            ):
+                # Top-level entries are user identifiers, not schema fields.
+                typed = {name: lowercase_schema(item) for name, item in typed.items()}
+            else:
+                typed = lowercase_schema(typed)
+            values[key.lower()] = typed
         result[section.lower()] = values
     return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
 

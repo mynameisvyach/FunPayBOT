@@ -10,7 +10,6 @@ import secrets
 import time
 from datetime import datetime
 from decimal import Decimal
-from zoneinfo import ZoneInfo
 
 from .finance import FinancialLedger, RMTHubStatistics, WithdrawalCosts, money
 from .logging_setup import plugin_logger
@@ -403,23 +402,22 @@ class ReleaseFeatures:
                     raise ValueError(
                         "Фактические суммы отличаются от расчёта; нужна сверка"
                     )
+            except Exception as error:
+                op["status"] = "unknown"
+                self.state.save()
+                LOG.error("Withdrawal outcome unknown: %s", type(error).__name__)
+                notice = f"⚠️ Вывод {key}: результат неизвестен. Повтор заблокирован. Проверьте историю на FunPay."
+            else:
                 op.update(
                     status="done", debit=str(actual_debit), receive=str(actual_receive)
                 )
-                FinancialLedger(self.state).allocate_withdrawal(op)
-                await self.say(
-                    "main",
-                    f"💸 Заявка на вывод принята FunPay\nСписано: {op['debit']} ₽\nК получению: {op['receive']} {op.get('receive_currency', 'RUB')}\nРасходы на вывод по учёту: {op['fee']} ₽\n{human_time(self.cfg)}\nЗачисление на внешний счёт проверяется отдельно.",
-                )
                 self.state.d.pop("balance", None)
-            except Exception as e:
-                op["status"] = "unknown"
-                LOG.error("Withdrawal outcome unknown: %s", type(e).__name__)
-                await self.say(
-                    "main",
-                    f"⚠️ Вывод {key}: результат неизвестен. Повтор заблокирован. Проверьте историю на FunPay.",
-                )
-            self.state.save()
+                FinancialLedger(self.state).allocate_withdrawal(op)
+                notice = f"💸 Заявка на вывод принята FunPay\nСписано: {op['debit']} ₽\nК получению: {op['receive']} {op.get('receive_currency', 'RUB')}\nРасходы на вывод по учёту: {op['fee']} ₽\n{human_time(self.cfg)}\nЗачисление на внешний счёт проверяется отдельно."
+        try:
+            await self.say("main", notice)
+        except Exception:
+            LOG.exception("Не отправлено уведомление о выводе %s", key)
 
     async def withdrawal_history(self):
         rows = sorted(
@@ -486,15 +484,21 @@ class ReleaseFeatures:
                 f"После сверки FunPay пришлите списанную сумму в RUB и полученную сумму в {unit} через пробел. Отмена: /menu.",
             )
         elif data.startswith(("reconcile_done:", "reconcile_absent:")):
-            kind, key = data.split(":")
-            op = self.state.d["withdrawals"].get(key)
-            if op and op["status"] in ("pending", "unknown"):
-                op["status"] = "done" if kind == "reconcile_done" else "absent"
-                op["reconciled_by"] = user
-                op["reconciled_at"] = time.time()
-                if op["status"] == "done":
-                    FinancialLedger(self.state).allocate_withdrawal(op)
-                self.state.save()
+            if self.cash_lock.locked():
+                await self.say(
+                    "main", "Дождитесь завершения текущего вывода перед сверкой."
+                )
+                return True
+            async with self.cash_lock:
+                kind, key = data.split(":")
+                op = self.state.d["withdrawals"].get(key)
+                if op and op["status"] in ("pending", "unknown"):
+                    op["status"] = "done" if kind == "reconcile_done" else "absent"
+                    op["reconciled_by"] = user
+                    op["reconciled_at"] = time.time()
+                    if op["status"] == "done":
+                        FinancialLedger(self.state).allocate_withdrawal(op)
+                    self.state.save()
             await self.withdrawal_history()
         elif data == "ledger_export":
             body = json.dumps(
@@ -677,12 +681,9 @@ class ReleaseFeatures:
 
     async def release_tick(self):
         now = time.time()
-        if now >= self.state.d.get("plugins_scan_due", 0):
-            self.state.d["plugins_scan_due"] = now + 15
+        if now >= getattr(self, "_plugins_scan_due", 0):
+            self._plugins_scan_due = now + 15
             await self.reload_plugins()
-        day = datetime.now(ZoneInfo(self.cfg.get("General", "timezone"))).strftime(
-            "%Y-%m-%d"
-        )
         for name, operation in [
             ("tickets", self.ticket_tick),
             ("finance_notices", self.finance_notification_tick),

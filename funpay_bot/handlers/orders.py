@@ -240,6 +240,9 @@ class OrdersMixin:
                 json.dumps([text, markup], ensure_ascii=False).encode()
             ).hexdigest()
             if mid and row.get("render_signature") == signature:
+                if row.get("rendered_revision") != revision:
+                    row["rendered_revision"] = revision
+                    self.state.save()
                 return
             if mid:
                 try:

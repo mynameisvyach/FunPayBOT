@@ -229,10 +229,12 @@ class FinancialLedger:
                 break
         allocated_fee = Decimal("0")
         allocated_service = Decimal("0")
-        for index, (key, take) in enumerate(allocation):
-            part = money(fee * take / debit) if debit else Decimal("0")
-            if remaining == 0 and index == len(allocation) - 1:
-                part = fee - allocated_fee
+        # Round cumulative shares so the last order never absorbs a negative remainder.
+        distributed = Decimal("0")
+        service_total = money(operation.get("service_fee", fee))
+        for key, take in allocation:
+            distributed += take
+            part = money(fee * distributed / debit) - allocated_fee
             allocated_fee += part
             row = self.state.d["ledger"][key]
             row["withdrawn"] = str(money(row.get("withdrawn", 0)) + take)
@@ -240,13 +242,7 @@ class FinancialLedger:
                 row.get("actual_service_fee", row.get("actual_fee", 0))
             )
             row["actual_fee"] = str(money(row.get("actual_fee", 0)) + part)
-            service = (
-                money(money(operation.get("service_fee", fee)) * take / debit)
-                if debit
-                else Decimal("0")
-            )
-            if remaining == 0 and index == len(allocation) - 1:
-                service = money(operation.get("service_fee", fee)) - allocated_service
+            service = money(service_total * distributed / debit) - allocated_service
             allocated_service += service
             row["actual_service_fee"] = str(previous_service + service)
             row["actual_fx_loss"] = str(

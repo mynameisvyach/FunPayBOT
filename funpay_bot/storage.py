@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -61,7 +62,12 @@ class State:
         self.save()
 
     def save(self):
-        atomic_write(self.path, json.dumps(self.d, ensure_ascii=False, indent=2))
+        payload = json.dumps(self.d, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode()).digest()
+        if digest == getattr(self, "_last_digest", None) and self.path.is_file():
+            return
+        atomic_write(self.path, payload)
+        self._last_digest = digest
 
     @staticmethod
     def message_identity(identity):
@@ -123,10 +129,18 @@ class State:
         busy_orders = set()
         for key, row in actions.items():
             if row.get("status") in ("pending", "unknown"):
-                busy_orders.update(order for order in ledger if order in key.split(":"))
+                busy_orders.update(part for part in key.split(":") if part in ledger)
         for row in outbox.values():
             if row.get("status") not in ("done", "cancelled"):
                 busy_orders.add(str(row.get("event", {}).get("order_id", "")))
+        # Keep a compact final status for the seven-day report across time zones.
+        stats = self.d.get("completed_order_stats", {})
+        if now >= getattr(self, "_next_stats_cleanup", 0):
+            self._next_stats_cleanup = now + 3600
+            for key, summary in list(stats.items()):
+                if summary.get("updated_at", 0) < now - 8 * 86400:
+                    stats.pop(key)
+                    removed += 1
         for order, row in list(self.d.get("order_cards", {}).items()):
             if row.get("status") not in ("CLOSED", "REFUNDED") or order in busy_orders:
                 continue
@@ -137,9 +151,7 @@ class State:
             ledger.get(order, {}).setdefault("handled_status", row["status"])
             for section in (
                 "order_cards",
-                "orders",
                 "ticket_reviews",
-                "completed_order_stats",
             ):
                 if self.d.get(section, {}).pop(order, None) is not None:
                     removed += 1
@@ -149,6 +161,12 @@ class State:
                 and order not in busy_orders
                 and order not in self.d.get("order_cards", {})
             ):
+                updated = row.get("updated_at", 0)
+                if updated >= now - 8 * 86400:
+                    self.d.setdefault("completed_order_stats", {})[order] = {
+                        "updated_at": updated,
+                        "status": row["status"],
+                    }
                 self.d["orders"].pop(order)
                 removed += 1
         for key, row in list(outbox.items()):
@@ -204,7 +222,7 @@ class State:
                 plugin_id, set()
             ):
                 continue
-            order = next((value for value in ledger if value in key.split(":")), None)
+            order = next((part for part in key.split(":") if part in ledger), None)
             message_action = key.startswith(
                 (
                     "greeting:",
@@ -295,8 +313,17 @@ class State:
                 ui.pop(mid)
                 removed += 1
         messages = self.d.get("message_callbacks", {})
+        keep = {
+            str(cards.get("orders/order:" + key))
+            for key in self.d.get("order_cards", {})
+        }
+        keep.update(
+            str(row.get("message_id"))
+            for row in self.d.get("ticket_reviews", {}).values()
+            if not row.get("resolved")
+        )
         for mid in list(messages):
-            if mid not in ui:
+            if mid not in ui and mid not in keep:
                 messages.pop(mid)
                 removed += 1
         references = self.d.get("card_callbacks", {})

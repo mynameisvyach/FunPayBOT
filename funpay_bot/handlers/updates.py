@@ -152,6 +152,11 @@ class UpdatesMixin:
                 ):
                     callback_notice = notice(plugin_action)
             await self.acknowledge_callback(call["id"], callback_notice)
+            if call["data"].startswith("upgrade:"):
+                from ..updates import upgrade_callback
+
+                await upgrade_callback(self, call["data"], user, topic, message)
+                return
             if call.get("data") == "rates:refresh":
                 if topic == "main" and message.get("message_id") == self.state.d[
                     "cards"

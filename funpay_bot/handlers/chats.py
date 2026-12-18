@@ -96,8 +96,7 @@ class ChatsMixin:
             reason = "FunPay вернул HTTP " + str(status)
         else:
             reason = "ошибка " + name + "; подробности в журнале"
-        record = logging.LogRecord("FunPayBOT", logging.INFO, "", 0, reason, (), None)
-        reason = Redactor(self.cfg).format(record).partition("FunPayBOT: ")[2]
+        reason = Redactor(self.cfg).redact(reason)
         return " ".join(reason.split())[:350], bool(rejected)
 
     async def send_receipt(self, topic, message, text):

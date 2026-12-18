@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from pathlib import Path
 
 from .metadata import ROOT
 
@@ -142,7 +143,19 @@ def dependency_issues(plugin_names=None):
         return issues
     for module, package in modules.items():
         try:
-            import_module(module)
+            if module == "matplotlib.pyplot":
+                # Keep the chart stack out of the resident bot process.
+                from importlib.util import find_spec
+
+                spec = find_spec("matplotlib")
+                if (
+                    not spec
+                    or not spec.origin
+                    or not Path(spec.origin).with_name("pyplot.py").is_file()
+                ):
+                    raise ImportError(module)
+            else:
+                import_module(module)
         except Exception:
             issues.append({"kind": "import", "package": package, "module": module})
     return issues

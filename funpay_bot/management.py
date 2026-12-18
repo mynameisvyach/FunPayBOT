@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import io
 import json
@@ -37,7 +36,9 @@ class BackupArchive:
     def build(cls, root, state, config_path=None):
         files = {
             "config.json": Path(config_path or root / "config.json").read_bytes(),
-            "data/state.json": json.dumps(state, ensure_ascii=False, indent=2).encode(),
+            "data/state.json": json.dumps(
+                state, ensure_ascii=False, separators=(",", ":")
+            ).encode(),
         }
         for path in sorted((root / "plugins").glob("*/*.json")):
             relative = path.relative_to(root).as_posix()
@@ -50,9 +51,20 @@ class BackupArchive:
                 name: hashlib.sha256(body).hexdigest() for name, body in files.items()
             },
         }
+        for name, content in files.items():
+            if name != "data/state.json" and not isinstance(json.loads(content), dict):
+                raise ValueError("Ожидается JSON-объект: " + name)
+        metadata = json.dumps(manifest).encode()
+        if (
+            len(files) + 1 > 500
+            or len(metadata) + sum(map(len, files.values())) > cls.limit
+        ):
+            raise ValueError(
+                "Архив не помещается в лимиты восстановления (500 файлов, 40 МиБ)"
+            )
         body = io.BytesIO()
         with zipfile.ZipFile(body, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("manifest.json", json.dumps(manifest))
+            archive.writestr("manifest.json", metadata)
             for name, content in files.items():
                 archive.writestr(name, content)
         if body.tell() > cls.limit:
@@ -112,6 +124,22 @@ class BackupArchive:
             "binding", {}
         ).get("group") != current.get("binding", {}).get("group"):
             raise ValueError("Архив принадлежит другому боту, аккаунту или группе")
+        for key, entry in current.get("ledger", {}).items():
+            previous = restored.get("ledger", {}).get(key)
+            if not isinstance(previous, dict) or any(
+                entry.get(field) != previous.get(field)
+                for field in (
+                    "status",
+                    "credit",
+                    "currency",
+                    "withdrawn",
+                    "cost",
+                    "actual_fee",
+                )
+            ):
+                raise ValueError(
+                    "Архив изменит финансовую историю. Нужна актуальная копия."
+                )
         for section in ("actions", "withdrawals"):
             for key, value in current.get(section, {}).items():
                 if value.get("status") in ("done", "pending", "unknown"):
@@ -514,10 +542,14 @@ class ManagementFeatures:
         return kind == "restore"
 
     async def backup(self):
-        async with self.lock:
-            body = BackupArchive.build(
-                self.cfg.path.parent, copy.deepcopy(self.state.d), self.cfg.path
-            )
+        try:
+            async with self.lock:
+                body = BackupArchive.build(
+                    self.cfg.path.parent, self.state.d, self.cfg.path
+                )
+        except ValueError as error:
+            await self.say("main", f"Резервная копия не создана. {error}")
+            return
         await self.tg.call(
             "send_document",
             chat_id=self.group,
@@ -565,6 +597,7 @@ class ManagementFeatures:
                 archive.writestr("manifest.json", json.dumps(manifest))
                 for name, content in files.items():
                     archive.writestr(name, content)
+            BackupArchive.read(body.getvalue())
             pending = self.cfg.path.parent / "data" / "restore-pending.zip"
             pending.parent.mkdir(parents=True, exist_ok=True)
             import os

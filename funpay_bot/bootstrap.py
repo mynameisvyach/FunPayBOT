@@ -101,7 +101,8 @@ async def live(cfg, state):
                                     await app.handle_event(event)
                                 else:
                                     state.d["inbox"].setdefault(event["id"], event)
-                            state.save()
+                            if events:
+                                state.save()
                             for key, event in list(state.d["inbox"].items()):
                                 try:
                                     await app.handle_event(event)
@@ -127,7 +128,13 @@ async def live(cfg, state):
                     LOG.exception("Ошибка планировщика")
                 await asyncio.sleep(2)
 
-        tasks = [asyncio.create_task(poll_fp()), asyncio.create_task(scheduler())]
+        from .updates import check_once
+
+        tasks = [
+            asyncio.create_task(poll_fp()),
+            asyncio.create_task(scheduler()),
+            asyncio.create_task(check_once(app)),
+        ]
         try:
             # Explicit cursor persistence; process updates sequentially, never run user handlers concurrently.
             while not app.restart_requested:
@@ -295,14 +302,20 @@ def configuration_issues(cfg):
             add(section, key, "число вне допустимого диапазона")
     for section in cfg.c.sections():
         for key in cfg.c[section]:
-            if section.casefold() != "plugins" and key in (
-                "enabled",
-                "online",
-                "watermark",
-                "only_new_chats",
-                "on_feedback_changed",
-                "hold_enabled",
-                "withdraw_notifications",
+            if (
+                section.casefold() == "notifications"
+                or section.casefold() != "plugins"
+                and key
+                in (
+                    "enabled",
+                    "online",
+                    "watermark",
+                    "only_new_chats",
+                    "check_updates",
+                    "on_feedback_changed",
+                    "hold_enabled",
+                    "withdraw_notifications",
+                )
             ):
                 try:
                     cfg.c.getboolean(section, key)
@@ -468,7 +481,9 @@ def installer(cfg, issues=None):
             print(f"\n{label}\n{hint}")
             if issue.get("secret"):
                 if not sys.stdin.isatty():
-                    raise StartupError("Для ввода секретов откройте интерактивный терминал.")
+                    raise StartupError(
+                        "Для ввода секретов откройте интерактивный терминал."
+                    )
                 print("Ввод скрыт. Вставьте значение и нажмите Enter.")
             read = getpass.getpass if issue.get("secret") else input
             value = read(label + ": ").strip()
@@ -581,6 +596,10 @@ def main():
     setup_logs(cfg, directory)
     state = State(directory / "state.json")
     restart = asyncio.run(live(cfg, state))
+    if restart and hasattr(state, "prepared_update"):
+        from .updates import apply_prepared
+
+        apply_prepared(state)
     guard.file.close()
     if restart:
         os.execv(

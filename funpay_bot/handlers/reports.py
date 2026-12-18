@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import os
+import subprocess
+import sys
 import secrets
 import time
 from datetime import datetime, timedelta
@@ -15,7 +19,7 @@ from ..finance import FinancialLedger, WithdrawalCosts
 from ..framework import (
     plugin_capability,
 )
-from ..metadata import LOG, human_time
+from ..metadata import LOG, ROOT, human_time
 from ..ui import ui_collect_statistics, ui_date
 
 
@@ -356,9 +360,37 @@ class ReportsMixin:
             "main", "menu", report["pages"][page], rows, new_message=new_message
         )
 
+    @staticmethod
+    def chart_worker(snapshot):
+        # Only pass chart arrays. Release matplotlib and its native buffers after rendering.
+        payload = {key: snapshot[key] for key in ("labels", "series", "unit_series")}
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import json,sys; from funpay_bot.handlers.reports import ReportsMixin; "
+                "sys.stdout.buffer.write(ReportsMixin.report_image(json.load(sys.stdin.buffer)))",
+            ],
+            input=json.dumps(payload).encode(),
+            stdout=subprocess.PIPE,
+            cwd=ROOT,
+            env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+            timeout=120,
+            check=True,
+        )
+        if not result.stdout.startswith(b"\x89PNG"):
+            raise ValueError("Не удалось сформировать график")
+        return result.stdout
+
     async def report(self):
         snapshot = self.report_snapshot()
-        png = await asyncio.to_thread(self.report_image, snapshot)
+        async with self.report_lock:
+            try:
+                png = await asyncio.to_thread(self.chart_worker, snapshot)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                LOG.exception("Не удалось построить график. Отправляю текст отчёта")
+                png = None
         token = secrets.token_hex(6)
         rows = [
             [
@@ -366,13 +398,17 @@ class ReportsMixin:
                 {"text": "Закрыть", "callback_data": "ui:close"},
             ]
         ]
+        content = (
+            {"photo": ("report.png", png), "caption": snapshot["caption"]}
+            if png
+            else {"text": snapshot["caption"] + "\nГрафик недоступен."}
+        )
         msg = await self.tg.call(
-            "send_photo",
+            "send_photo" if png else "send_message",
             chat_id=self.group,
             message_thread_id=self.state.d["topics"]["main"],
-            photo=("report.png", png),
-            caption=snapshot["caption"],
             reply_markup={"inline_keyboard": rows},
+            **content,
         )
         reports = self.state.d.setdefault("reports", {})
         reports[token] = {"pages": snapshot["pages"], "message_id": msg["message_id"]}

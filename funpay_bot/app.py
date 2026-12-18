@@ -56,6 +56,7 @@ class App(
         self.cash_lock = asyncio.Lock()
         self.card_locks = {}
         self.rates_lock = asyncio.Lock()
+        self.report_lock = asyncio.Lock()
         self.rates_created = False
         self.topic_icons = None
         self.topic_icons_retry_at = 0
@@ -75,9 +76,11 @@ class App(
         self.started = time.time()
 
     async def boot(self):
+        self.restore_action_buttons()
         await self.topic("main", "⚙️ Главное")
         await self.topic("orders", "📦 Заказы")
         await self.reload_plugins()
+        self._plugins_scan_due = time.time() + 15
         await self.refresh_all_chat_controls()
         await self.menu()
         for row in self.state.d.get("notification_outbox", {}).values():
@@ -101,14 +104,42 @@ class App(
                 f"⚠ После предыдущего запуска требуют сверки {unknown} действий. Автоповтор отключён; проверьте журнал, историю вывода и FunPay.",
             )
 
+    def restore_action_buttons(self):
+        # Rebuild tokens dropped by older startup cleanups for existing messages.
+        data = self.state.d
+        callbacks = data.setdefault("message_callbacks", {})
+        for key, row in data.get("order_cards", {}).items():
+            mid = data["cards"].get("orders/order:" + key)
+            if not mid or row.get("status") != "PAID":
+                continue
+            actions = ["done", "refund", "cancel"]
+            request = row.get("refund_confirmation", {})
+            if request.get("token"):
+                actions.append("confirm:" + request["token"])
+            if len(row.get("history", [])) > 1:
+                actions.extend(f"page:{n}" for n in range(len(self.order_pages(row))))
+            callbacks[str(mid)] = [
+                self.encode_callback(f"ord:{key}:{action}") for action in actions
+            ]
+        for key, row in data.get("ticket_reviews", {}).items():
+            if row.get("message_id") and not row.get("resolved"):
+                callbacks[str(row["message_id"])] = [
+                    self.encode_callback(f"ticketreview:{key}:{choice}")
+                    for choice in ("clear", "ambiguous", "skip")
+                ]
+
     @staticmethod
     def plugin_icon(name):
         prefix = str(name).strip().split(" ", 1)[0]
         return prefix if prefix and not prefix[0].isalnum() else None
 
     async def reload_plugins(self, *, force=False):
-        fresh = Config(self.cfg.path)
-        self.cfg.c["Plugins"] = dict(fresh.c["Plugins"])
+        stamp = self.cfg.path.stat()
+        signature = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+        if force or getattr(self, "_plugin_config_signature", None) != signature:
+            fresh = Config(self.cfg.path)
+            self.cfg.c["Plugins"] = dict(fresh.c["Plugins"])
+            self._plugin_config_signature = signature
         names = configured_plugin_names(self.cfg)
         wanted = set()
         disabled = self.state.d["plugin_disabled"]
@@ -297,7 +328,8 @@ class App(
                     metadata.get("title", name),
                     icon_emoji=metadata.get("topic_icon"),
                 )
-        self.state.save()
+        if prepared_plugins or force:
+            self.state.save()
         await self.sync_commands()
 
     async def sync_commands(self):

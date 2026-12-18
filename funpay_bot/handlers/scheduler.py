@@ -160,7 +160,10 @@ class SchedulerMixin:
             LOG.log(
                 logging.WARNING if failure else logging.INFO,
                 "Автоподнятие: категория %s, %s, интервал %g с (%s)",
-                category, failure or "лоты подняты", delay, source,
+                category,
+                failure or "лоты подняты",
+                delay,
+                source,
             )
             if failure:
                 continue
@@ -172,7 +175,8 @@ class SchedulerMixin:
                 continue
             LOG.warning(
                 "Автоподнятие: категория %s, сбой уведомления Telegram (%s)",
-                category, delivery_error,
+                category,
+                delivery_error,
             )
 
     async def tick(self):
@@ -183,8 +187,12 @@ class SchedulerMixin:
             await self.flush_order_cards()
             await self.release_tick()
             await self.flush_order_cards()
-            self.state.cleanup_completed(now)
-            self.state.save()
+            # Immediate saves cover critical events. Checkpoint other changes once per minute.
+            if self.state.cleanup_completed(now) or now >= getattr(
+                self, "_checkpoint_due", 0
+            ):
+                self.state.save()
+                self._checkpoint_due = now + 60
             if self.cfg.flag("SellerStatus", "online"):
                 for key, job in list(self.state.d["jobs"].items()):
                     row = self.state.d.get("order_cards", {}).get(
@@ -206,8 +214,17 @@ class SchedulerMixin:
                         continue
                     if job["due"] > now or not self.cfg.flag(job["section"]):
                         continue
-                    current = await self.fp.order_status(job["event"]["order_id"])
+                    try:
+                        current = await self.fp.order_status(job["event"]["order_id"])
+                    except Exception:
+                        LOG.exception(
+                            "Не удалось проверить статус заказа %s",
+                            job["event"]["order_id"],
+                        )
+                        current = None
                     if not current:
+                        job["due"] = now + 60
+                        self.state.save()
                         continue
                     if current:
                         if current["status"] != row.get("status"):
