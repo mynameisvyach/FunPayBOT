@@ -704,6 +704,39 @@ class FunPayClient(FunPayOperations):
             def get_result(self, payload):
                 return self.account.runner_request(payload)
 
+            pending_orders_counter = None
+            sales_retry_at = 0.0
+
+            def parse_updates(self, updates_objects):
+                # The vendor runner acknowledges the sales counter before loading
+                # sales. Keep it locally if that load failed or its list was rejected.
+                chat_updates = []
+                orders_counter = self.pending_orders_counter
+                for item in updates_objects:
+                    if item.get("type") == "orders_counters":
+                        orders_counter = item
+                    else:
+                        chat_updates.append(item)
+                if orders_counter is None or not self.make_order_requests:
+                    return super().parse_updates(updates_objects)
+
+                if time.monotonic() < self.sales_retry_at:
+                    self.pending_orders_counter = orders_counter
+                    return super().parse_updates(chat_updates)
+
+                previous_sales = self.saved_orders
+                self.pending_orders_counter = orders_counter
+                events = super().parse_updates([orders_counter, *chat_updates])
+                if self.saved_orders is previous_sales:
+                    self.sales_retry_at = time.monotonic() + 30
+                    LOG.warning("Повторная проверка списка продаж через 30 с")
+                else:
+                    if self.sales_retry_at:
+                        LOG.info("Опрос списка продаж восстановлен")
+                    self.pending_orders_counter = None
+                    self.sales_retry_at = 0.0
+                return events
+
             def generate_new_message_events(self, chats_data, chats=None):
                 # Unknown chats may contain old history outside the initial list.
                 # Only mirror their latest message on first discovery.
