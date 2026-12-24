@@ -61,6 +61,49 @@ def normalize_lots(data):
     return result
 
 
+def normalize_chip_rows(data):
+    """Проверяет перенос цены и количества между одинаковыми позициями FunPay."""
+    rows = data.get("lots")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 1000:
+        raise ValueError("Нужно от 1 до 1000 валютных позиций")
+    seen = set()
+    result = []
+    for row in rows:
+        category = row["category"]
+        slot = row["slot"]
+        currency = row["currency"]
+        price = Decimal(str(row["price"]))
+        amount = row["amount"]
+        if (
+            type(category) is not int
+            or category <= 0
+            or not isinstance(slot, str)
+            or not re.fullmatch(r"[0-9]{1,12}(?:-[0-9]{1,12}){0,7}", slot)
+            or not isinstance(currency, str)
+            or not re.fullmatch(r"[A-Z]{3,8}", currency)
+            or not price.is_finite()
+            or not 0 < price <= Decimal("1000000000")
+            or float(price) == 0
+            or type(amount) is not int
+            or not 0 <= amount <= 2_147_483_647
+            or (category, slot) in seen
+        ):
+            raise ValueError("Неверная или повторяющаяся валютная позиция")
+        seen.add((category, slot))
+        result.append(
+            {
+                "category": category,
+                "slot": slot,
+                "currency": currency,
+                "price": str(price),
+                "amount": amount,
+            }
+        )
+    if len({row["category"] for row in result}) > 10:
+        raise ValueError("Максимум 10 валютных категорий в файле")
+    return result
+
+
 def parse_quantities(text):
     """Проверяет список положительных целых количеств и исключает повторы."""
     parts = re.split(r"[\s,;]+", str(text).strip())

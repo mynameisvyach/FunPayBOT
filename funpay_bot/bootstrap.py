@@ -104,8 +104,11 @@ async def live(cfg, state):
                             if events:
                                 state.save()
                             for key, event in list(state.d["inbox"].items()):
+                                if event.get("due", 0) > time.time():
+                                    continue
                                 try:
-                                    await app.handle_event(event)
+                                    if await app.handle_event(event) is False:
+                                        continue
                                 except Exception as e:
                                     LOG.exception(
                                         "Не обработано событие %s; оставлено в очереди для повторной обработки",

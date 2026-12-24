@@ -483,7 +483,22 @@ class ManagementFeatures:
                     except ValueError:
                         await self.say("main", "Нужен URL прокси с адресом и портом.")
                         return True
-                self.cfg.set(pending["section"], "proxy", value)
+                section = pending["section"]
+                try:
+                    if section == "Telegram":
+                        from .telegram import check_proxy
+
+                        await check_proxy(self.cfg, self.group, value)
+                    else:
+                        await self.fp.check_proxy(value)
+                except Exception:
+                    await self.say(
+                        "main",
+                        "Проверка соединения не прошла. Прежняя настройка сохранена. "
+                        "Проверьте адрес и доступы и повторите ввод.",
+                    )
+                    return True
+                self.cfg.set(section, "proxy", value)
             else:
                 if not re.fullmatch(r"[A-Za-z0-9]{16,256}", value):
                     await self.say("main", "Неверный формат golden_key.")
@@ -1015,8 +1030,13 @@ class ManagementFeatures:
                 context = await self.fp.ticket_context(key)
                 if context.get("status") != "PAID":
                     continue
+                fulfilled = bool(
+                    self.state.d.get("order_cards", {}).get(key, {}).get("fulfilled")
+                )
                 fingerprint = hashlib.sha256(
-                    json.dumps(context, sort_keys=True, ensure_ascii=False).encode()
+                    json.dumps(
+                        [context, fulfilled], sort_keys=True, ensure_ascii=False
+                    ).encode()
                 ).hexdigest()
                 review = reviews.get(key, {})
                 if review.get("fingerprint") != fingerprint:
@@ -1024,6 +1044,8 @@ class ManagementFeatures:
                 reasons = TicketClassifier.reasons(context.get("messages", []))
                 if not context.get("complete", False):
                     reasons.append({"match": "Не удалось получить полную историю"})
+                if not fulfilled:
+                    reasons.append({"match": "В боте нет отметки о выполнении заказа"})
                 if reasons and not review.get("resolved"):
                     if not review:
                         notice = (
@@ -1041,7 +1063,7 @@ class ManagementFeatures:
                                 "inline_keyboard": [
                                     [
                                         {
-                                            "text": "Нет претензий → список 1",
+                                            "text": "Выдачу проверил → список 1",
                                             "callback_data": f"ticketreview:{key}:clear",
                                         }
                                     ],

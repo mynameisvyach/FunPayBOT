@@ -8,6 +8,16 @@ import re
 import time
 
 
+async def check_proxy(cfg, group, proxy):
+    """Проверяет доступ к своей группе через отдельную временную сессию."""
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+
+    async with AiohttpSession(proxy=proxy or None, timeout=8) as session:
+        bot = Bot(cfg.get("Telegram", "token"), session=session)
+        await bot.get_chat(group)
+
+
 class Telegram:
     """Управляет общей очередью исходящих запросов для тем, карточек, плагинов и чатов."""
 

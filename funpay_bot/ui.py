@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 from zoneinfo import ZoneInfo
 
@@ -205,6 +205,9 @@ def ui_format_health_summary(health: Mapping[str, Mapping[str, Any]]) -> str:
             if item.get("last_error") or item.get("error")
             else ""
         )
+        if item.get("last_success"):
+            stamp = datetime.fromtimestamp(item["last_success"], timezone.utc)
+            detail += f" · последний успешный проход {stamp:%d.%m %H:%M} UTC"
         rows.append(f"• <code>{html.escape(str(worker))}</code>: {state}{detail}")
     return "\n".join(rows)
 

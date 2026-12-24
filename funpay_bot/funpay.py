@@ -411,6 +411,34 @@ class FunPayOperations:
             "chat": self.resolve_chat(o.chat_id, o.buyer_username),
         }
 
+    async def recover_order_card(self, order_id, chat, buyer_id):
+        """Читает подтверждённую площадкой продажу для карточки без запуска выдачи."""
+        order = await self.invoke(self.account.get_order, order_id)
+        order_chat = str(getattr(order, "chat_id", ""))
+        if (
+            str(order.id) != order_id
+            or order.seller_id != self.account.id
+            or order.buyer_id == self.account.id
+            or (buyer_id and str(order.buyer_id) != str(buyer_id))
+            or (order_chat.isdigit() and order_chat != str(chat))
+            or order.status.name
+            not in {"PAID", "CLOSED", "REFUNDED", "PARTIALLY_REFUNDED"}
+        ):
+            return None
+        values = order_template_values(order)
+        return {
+            **values,
+            "kind": "order",
+            "chat": str(chat),
+            "username": order.buyer_username or "Покупатель",
+            "order_id": order_id,
+            "status": order.status.name,
+            "description": values["order_desc"],
+            "category": str(order.subcategory.id) if order.subcategory else "",
+            "amount": order.amount,
+            "currency": order.currency.name,
+        }
+
     async def refund_order(self, order):
         await self.invoke(self.account.refund, order)
 
@@ -661,6 +689,29 @@ class FunPayClient(FunPayOperations):
                     )
                 raise
 
+    async def check_proxy(self, proxy):
+        """Проверяет авторизацию через отдельную сессию, не меняя рабочий клиент."""
+
+        def read():
+            from FunPayAPI import Account
+            from requests.adapters import HTTPAdapter
+
+            candidate = Account(
+                self.cfg.get("FunPay", "golden_key"),
+                user_agent=self.cfg.get("FunPay", "user_agent") or None,
+                requests_timeout=8,
+                proxy={"http": proxy, "https": proxy} if proxy else None,
+            )
+            candidate.session.mount("https://", HTTPAdapter(max_retries=0))
+            try:
+                candidate.get()
+                if candidate.id != self.account.id:
+                    raise ValueError("FunPay вернул другой аккаунт")
+            finally:
+                candidate.session.close()
+
+        await asyncio.wait_for(asyncio.to_thread(read), timeout=12)
+
     async def start(self):
         from .bootstrap import verify_api
 
@@ -784,6 +835,10 @@ class FunPayClient(FunPayOperations):
                 }
             )
             mt = getattr(m.type, "name", "")
+            if m.author_id == 0 and mt == "ORDER_PURCHASED":
+                match = re.search(r"#([A-Z0-9]{8})\.", m.text or "")
+                if match:
+                    result[0]["paid_order_id"] = match[1]
             if m.author_id == 0 and mt in (
                 "NEW_FEEDBACK",
                 "FEEDBACK_CHANGED",
@@ -1055,6 +1110,50 @@ class FunPayClient(FunPayOperations):
             return result
 
         return await self.invoke(read)
+
+    async def chip_export(self, category):
+        """Экспортирует заполненные позиции, включая выключенные."""
+
+        def read():
+            fields = self.account.get_chip_fields(int(category))
+            return [
+                {
+                    "category": int(category),
+                    "slot": lot_id.split("-", 3)[3],
+                    "currency": self.account.currency.name,
+                    "price": str(offer.price),
+                    "amount": offer.amount,
+                    "was_active": offer.active,
+                }
+                for lot_id, offer in fields.chip_offers.items()
+                if offer.price and offer.amount is not None
+            ]
+
+        return await self.invoke(read, _lot_request=True)
+
+    async def chip_transfer(self, category, rows, *, active=None):
+        """Сверяет позиции с формой аккаунта и сохраняет всю категорию одним запросом."""
+
+        def transfer():
+            fields = self.account.get_chip_fields(category)
+            offers = {
+                lot_id.split("-", 3)[3]: offer
+                for lot_id, offer in fields.chip_offers.items()
+            }
+            if any(row["currency"] != self.account.currency.name for row in rows):
+                raise ValueError("Валюта файла отличается от валюты аккаунта")
+            if any(row["slot"] not in offers for row in rows):
+                raise ValueError("В этой категории FunPay отсутствуют позиции из файла")
+            if active is None:
+                return
+            for row in rows:
+                offer = offers[row["slot"]]
+                offer.price = float(Decimal(row["price"]))
+                offer.amount = row["amount"]
+                offer.active = active
+            self.account.save_chip(fields)
+
+        await self.invoke(transfer, _lot_request=True)
 
     async def chip_floor(self, category, lot_id):
         def read():

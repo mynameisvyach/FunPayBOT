@@ -127,6 +127,8 @@ class CommerceRuntime:
         if self.tasks:
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
         self.tasks.clear()
+        if runtime := getattr(self, "runtime", None):
+            runtime.health.setdefault("monitor", {})["running"] = False
 
     SETTINGS_SCHEMA = {}
     RECOVER_DELIVERY_CHECK = False
@@ -791,8 +793,22 @@ class CommerceRuntime:
         if now - self.last_check < 5:
             return
         self.last_check = now
-        if hasattr(self, "runtime"):
-            self.runtime.health["monitor"] = {"running": True, "error": None, "at": now}
+        runtime = getattr(self, "runtime", None)
+        monitor = runtime.health.setdefault("monitor", {}) if runtime else {}
+        try:
+            error = await self.check_orders(now)
+        except asyncio.CancelledError:
+            monitor.update(running=False)
+            raise
+        except Exception as error:
+            monitor.update(running=False, error=type(error).__name__, at=now)
+            raise
+        monitor.update(running=True, error=error, at=now)
+        if error is None:
+            monitor["last_success"] = time.time()
+
+    async def check_orders(self, now):
+        status_error = None
         for key, o in list(self.state["orders"].items()):
             if (
                 o["phase"] == "recipient"
@@ -862,7 +878,8 @@ class CommerceRuntime:
                                     [("Назад", "menu")],
                                 ],
                             )
-                except Exception:
+                except Exception as error:
+                    status_error = "Заказ #" + key + " · " + type(error).__name__
                     self.log.exception(
                         "Ошибка проверки состояния оплаты/выдачи: заказ=%s", key
                     )
@@ -874,7 +891,7 @@ class CommerceRuntime:
                 if getattr(self, "credential_error", None) != message:
                     self.log.warning("Плагин ожидает настройки: %s", message)
                 self.credential_error = message
-                return
+                return "Проверьте настройки доступа"
             if getattr(self, "credential_error", None):
                 self.log.info("Настройки поставщика прошли проверку")
             self.credential_error = None
@@ -903,6 +920,7 @@ class CommerceRuntime:
                 await self.manage_lots("price_lots")
             if self.flag("auto_stock"):
                 await self.manage_lots("stock")
+        return status_error
 
     def extra_operation_cost(self):
         return Decimal("0")

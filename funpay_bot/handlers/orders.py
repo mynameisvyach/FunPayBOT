@@ -66,6 +66,8 @@ class OrdersMixin:
     def record_order_status(self, event):
         row = self.order_record(event)
         status = event["status"]
+        if row.pop("recovered_notice", False):
+            row["revision"] += 1
         if row["status"] == status:
             return
         row["status"] = status
@@ -137,6 +139,8 @@ class OrdersMixin:
             else row.get("progress_text")
             or self.ORDER_PHASES.get(row["phase"], "Ожидает ручного выполнения")
         )
+        if row.get("recovered_notice"):
+            phase += " · статус проверен по сообщению FunPay"
         head = (
             f"📦 Заказ #{e['order_id']}\nПокупатель: {str(e.get('username', 'Покупатель'))[:100]}"
             f"\nТовар: {str(e.get('description', 'Не указан'))[:450]}\nКоличество: {str(e.get('amount', 1))[:20]}"
@@ -199,7 +203,7 @@ class OrdersMixin:
                         {"text": "Отмена", "callback_data": f"ord:{key}:cancel"},
                     ]
                 )
-            elif row["status"] == "PAID":
+            elif row["status"] == "PAID" and not row.get("recovered_notice"):
                 if (
                     not row.get("refund_pending")
                     and not row.get("plugin")
@@ -265,6 +269,10 @@ class OrdersMixin:
                         message_thread_id=self.state.d["topics"]["orders"],
                         text=text,
                         reply_markup=markup,
+                        disable_notification=(
+                            row["status"] == "PAID"
+                            and not self.cfg.flag("Notifications", "new_order")
+                        ),
                     )
                     self.state.d["cards"][cardkey] = message["message_id"]
                     self.state.save()

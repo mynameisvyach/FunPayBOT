@@ -390,7 +390,41 @@ class ChatsMixin:
                     row["mirrored"] = True
             self.state.save()
 
+    async def recover_paid_card(self, event):
+        key = event["order_id"]
+        data = self.state.d
+        if key in data.get("order_cards", {}) or "orders/order:" + key in data["cards"]:
+            return
+        try:
+            order = await self.fp.recover_order_card(
+                key, event["chat"], event.get("buyer_id")
+            )
+        except Exception as error:
+            attempts = event.get("attempts", 0) + 1
+            if attempts >= 6:
+                LOG.warning(
+                    "Карточка заказа #%s не восстановлена (%s)",
+                    key,
+                    type(error).__name__,
+                )
+                return
+            event.update(
+                attempts=attempts, due=time.time() + min(300, 30 * 2**attempts)
+            )
+            self.state.save()
+            LOG.warning(
+                "Проверка оплаты заказа #%s отложена (%s)", key, type(error).__name__
+            )
+            return False
+        if order:
+            self.record_order_status(order)
+            self.state.d["order_cards"][key]["recovered_notice"] = True
+            self.state.save()
+            await self.flush_order_cards()
+
     async def handle_event(self, e):
+        if e["kind"] == "paid_card":
+            return await self.recover_paid_card(e)
         if e["kind"] == "baseline":
             self.baseline.add(str(e["chat"]))
             LOG.debug(
@@ -438,6 +472,19 @@ class ChatsMixin:
         await self.topic(key, self.chat_label(e["chat"]))
         await self.refresh_chat_controls(e["chat"])
         if e["kind"] == "message":
+            if order_id := e.get("paid_order_id"):
+                key_id = "paid-card:" + order_id
+                self.state.d["inbox"].setdefault(
+                    key_id,
+                    {
+                        "kind": "paid_card",
+                        "id": key_id,
+                        "order_id": order_id,
+                        "chat": e["chat"],
+                        "buyer_id": e.get("buyer_id"),
+                        "due": time.time() + 20,
+                    },
+                )
             outgoing = self.state.d.get("outgoing_messages", {}).get(e["id"], {})
             if e.get("employee"):
                 author = (

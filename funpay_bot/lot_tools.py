@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .lot_files import (
     build_series,
+    normalize_chip_rows,
     normalize_lots,
     parse_quantities,
     validate_form_values,
@@ -234,10 +235,52 @@ class LotToolsManager:
                 ),
             )
             await self.prepare_import(user, lots)
+        elif action.startswith("chips_apply:"):
+            _, token, mode = action.split(":")
+            plan = self.imports.get(user)
+            if (
+                not plan
+                or plan.get("kind") != "chips"
+                or plan["token"] != token
+                or plan["expires"] < time.time()
+                or mode not in ("active", "inactive")
+            ):
+                return
+            if not self.ctx.app.cfg.flag("SellerStatus", "online"):
+                await self.ctx.say("Включите онлайн перед импортом.")
+                return
+            try:
+                for category, rows in plan["groups"].items():
+                    await self.ctx.backend.chip_transfer(category, rows)
+            except ValueError as error:
+                await self.ctx.say(str(error))
+                return
+            self.imports.pop(user)
+            done = 0
+            for category, rows in plan["groups"].items():
+                ok = await self.ctx.app.once(
+                    f"chip_import:{token}:{category}",
+                    lambda category=category, rows=rows: self.ctx.backend.chip_transfer(
+                        category, rows, active=mode == "active"
+                    ),
+                )
+                if not ok:
+                    break
+                done += len(rows)
+            await self.ctx.say(
+                f"Сохранено валютных позиций: {done} из {plan['count']}. "
+                "Если операция прервалась, проверьте позиции на FunPay перед повтором."
+            )
+            await self.menu()
         elif action.startswith("import_mode:"):
             _, token, mode = action.split(":")
             plan = self.imports.get(user)
-            if not plan or plan["token"] != token or plan["expires"] < time.time():
+            if (
+                not plan
+                or "lots" not in plan
+                or plan["token"] != token
+                or plan["expires"] < time.time()
+            ):
                 return
             plan["active"] = mode == "active"
             for row in plan["lots"]:
@@ -281,13 +324,16 @@ class LotToolsManager:
                     [("Загрузить JSON", "upload")],
                     [("Экспорт со складскими товарами", "export_stock")],
                     [("Экспорт категории, включая выключенные", "export_category")],
+                    [("Экспорт валютных позиций", "export_chips")],
                     [("‹ Назад", "menu")],
                 ],
             )
-        elif action == "export_category":
-            self.inputs[user] = ("export_category", time.time() + 300)
+        elif action in ("export_category", "export_chips"):
+            self.inputs[user] = (action, time.time() + 300)
             await self.ctx.card(
-                "Введите ID категории. Будут выгружены все свои обычные лоты в ней, включая выключенные. Этот способ работает и когда в категории нет активных лотов.",
+                "Введите ID валютной подкатегории. Будут выгружены заполненные позиции, включая выключенные."
+                if action == "export_chips"
+                else "Введите ID категории. Будут выгружены все свои обычные лоты в ней, включая выключенные.",
                 [[("Отмена", "menu")]],
             )
         elif action == "upload":
@@ -315,6 +361,7 @@ class LotToolsManager:
             plan = self.imports.pop(user, None)
             if (
                 not plan
+                or "lots" not in plan
                 or plan["token"] != action[15:]
                 or plan["expires"] < time.time()
             ):
@@ -391,6 +438,20 @@ class LotToolsManager:
             await self.ctx.say("Нужен числовой ID; откройте действие снова.")
             return
         category = int(text.strip())
+        if action == "export_chips":
+            rows = await self.ctx.backend.chip_export(category)
+            if not rows:
+                await self.ctx.say("Нет заполненных валютных позиций в этой категории.")
+                return
+            await self.ctx.file(
+                "chip-positions.json",
+                json.dumps(
+                    {"format": "funpay-chips-v1", "lots": rows},
+                    ensure_ascii=False,
+                    indent=2,
+                ).encode(),
+            )
+            return
         if action == "export_category":
             lots = await self.ctx.backend.lot_export(category=category)
             await self.export(lots, "own-lots-category.json")
@@ -412,7 +473,33 @@ class LotToolsManager:
         try:
             if len(body) > 45 * 1024 * 1024:
                 raise ValueError()
-            lots = normalize_lots(json.loads(body))
+            data = json.loads(body)
+            if isinstance(data, dict) and data.get("format") == "funpay-chips-v1":
+                try:
+                    rows = normalize_chip_rows(data)
+                except (ValueError, KeyError, TypeError, ArithmeticError):
+                    await self.ctx.say(
+                        "Не удалось прочитать файл валютных позиций. "
+                        "Используйте экспорт валютных позиций из меню бота."
+                    )
+                    return
+            else:
+                rows = None
+                lots = normalize_lots(data)
+            if rows is not None:
+                pending = self.inputs.get(user)
+                if (
+                    pending
+                    and pending[0] == "series_file"
+                    and pending[1] >= time.time()
+                ):
+                    await self.ctx.say(
+                        "Для валютных предложений FunPay задаёт готовые позиции. "
+                        "Загрузите файл через «Перенос своих лотов», чтобы обновить эти позиции."
+                    )
+                    return
+                await self.prepare_chips(user, rows)
+                return
             if not isinstance(lots, list) or not 1 <= len(lots) <= 1000:
                 raise ValueError()
             total_images = 0
@@ -473,6 +560,43 @@ class LotToolsManager:
             return
         self.inputs.pop(user, None)
         await self.prepare_import(user, lots)
+
+    async def prepare_chips(self, user, rows):
+        groups = {}
+        for row in rows:
+            groups.setdefault(row["category"], []).append(row)
+        try:
+            for category, group in groups.items():
+                await self.ctx.backend.chip_transfer(category, group)
+        except ValueError as error:
+            await self.ctx.say(str(error))
+            return
+        token = secrets.token_hex(6)
+        self.inputs.pop(user, None)
+        self.imports[user] = {
+            "kind": "chips",
+            "token": token,
+            "expires": time.time() + 900,
+            "groups": groups,
+            "count": len(rows),
+        }
+        await self.ctx.file(
+            "chip-positions-preview.json",
+            json.dumps(
+                {"format": "funpay-chips-v1", "lots": rows},
+                ensure_ascii=False,
+                indent=2,
+            ).encode(),
+        )
+        await self.ctx.card(
+            f"Обновить цену и количество у {len(rows)} существующих валютных позиций? "
+            "Проверьте точный список в файле. Выбранная активность применится ко всем позициям из списка.",
+            [
+                [("Сохранить и включить", f"chips_apply:{token}:active")],
+                [("Сохранить и выключить", f"chips_apply:{token}:inactive")],
+                [("Отмена", "menu")],
+            ],
+        )
 
     async def check_limits(self, lots):
         """Проверяет свежие ограничения формы каждой задействованной категории."""
