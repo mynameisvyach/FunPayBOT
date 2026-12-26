@@ -467,7 +467,7 @@ def log_event_reception(cfg):
     online = cfg.flag("SellerStatus", "online")
     LOG.info(
         "Статус FunPay BOT: %s",
-        "Онлайн (слушает FunPay)" if online else "Офлайн (включи в главном меню)",
+        "Обработка FunPay включена" if online else "Обработка FunPay на паузе",
         extra={"funpay_online": online},
     )
 
@@ -503,7 +503,7 @@ class ConsoleFormatter(Redactor):
             return text
         online = getattr(record, "funpay_online", None)
         if online is not None:
-            status = "Онлайн" if online else "Офлайн"
+            status = "включена" if online else "на паузе"
             color = "\033[92m" if online else "\033[97m"
             return text.replace(status, color + status + "\033[0m", 1)
         color = (

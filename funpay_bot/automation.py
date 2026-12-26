@@ -331,7 +331,7 @@ class ReleaseFeatures:
             ):
                 return
             if not self.cfg.flag("SellerStatus", "online"):
-                await self.say("main", "Включите онлайн перед выводом.")
+                await self.say("main", "Возобновите обработку FunPay в разделе «Автоматизация» перед выводом.")
                 return
             if (
                 op["method"] != self.cfg.get("AutoWithdraw", "method")

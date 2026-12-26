@@ -54,6 +54,8 @@ async def live(cfg, state):
         if state.d.get("identity", identity) != identity:
             raise ValueError("state.json принадлежит другому боту или аккаунту FunPay")
         state.d["identity"] = identity
+        preference = state.d.get("funpay_presence")
+        await app.check_presence(preference if type(preference) is bool else None)
         cleaned = state.cleanup_startup()
         if cleaned:
             LOG.info("Служебное состояние очищено: записей=%s", cleaned)
@@ -83,13 +85,13 @@ async def live(cfg, state):
                             "Опрос FunPay: %s",
                             "включён"
                             if online
-                            else "ПРИОСТАНОВЛЕН — включите Онлайн в главном меню",
+                            else "ПРИОСТАНОВЛЕН — возобновите в разделе Автоматизация",
                         )
                         previous_online = online
                     if not online and time.monotonic() - last_offline_log >= 60:
                         last_offline_log = time.monotonic()
                         LOG.debug(
-                            "Офлайн: новые события FunPay не запрашиваются; Telegram продолжает работать"
+                            "Пауза: новые события FunPay не запрашиваются; Telegram продолжает работать"
                         )
                     if online:
                         try:

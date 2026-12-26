@@ -402,6 +402,15 @@ class UpdatesMixin:
         return text
 
     async def callback(self, data, user):
+        if data in ("presence:on", "presence:off", "presence:check", "toggle:SellerStatus:online"):
+            # Old menu buttons may survive an upgrade. Only refresh on a legacy click.
+            await self.presence_menu({"presence:on": True, "presence:off": False}.get(data))
+            return
+        if data == "processing:toggle":
+            self.cfg.set("SellerStatus", "online", not self.cfg.flag("SellerStatus", "online"))
+            log_event_reception(self.cfg)
+            await self.menu("automation")
+            return
         if await self.management_callback(data, user):
             return
         if await self.automation_callback(data, user):
@@ -423,7 +432,7 @@ class UpdatesMixin:
                 "AutoWithdraw",
             }:
                 return
-            if key not in ("enabled", "online"):
+            if key != "enabled":
                 return
             if (
                 section == "AutoWithdraw"
@@ -434,8 +443,6 @@ class UpdatesMixin:
                     "Сначала выберите способ и сохранённые реквизиты в разделе вывода"
                 )
             self.cfg.set(section, key, not self.cfg.flag(section, key))
-            if section == "SellerStatus" and key == "online":
-                log_event_reception(self.cfg)
             if section == "AutoWithdraw":
                 await self.withdraw_menu()
             elif section == "SellerStatus" and key == "enabled":

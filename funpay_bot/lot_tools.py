@@ -140,12 +140,14 @@ class LotToolsManager:
         self.ctx = MainLotToolsContext(app, backend)
         self.inputs = {}
         self.plans = {}
+        self.selections = {}
         self.imports = {}
         self.series = {}
 
     async def stop(self):
         self.inputs.clear()
         self.plans.clear()
+        self.selections.clear()
         self.imports.clear()
         self.series.clear()
 
@@ -154,7 +156,8 @@ class LotToolsManager:
             "🧰 Инструменты лотов"
             + "\nРабота в главном меню.\nОбычные лоты; валютные предложения исключены.",
             [
-                [("🧹 Быстрая очистка", "clean")],
+                [("☑️ Выбрать лоты для удаления", "select_delete")],
+                [("🧹 Удалить все обычные лоты", "clean")],
                 [("🗑 Удаление по категории", "category")],
                 [("🌐 Экспорт публичных лотов", "public")],
                 [("📦 Выгрузить / загрузить свои лоты", "transfer")],
@@ -247,7 +250,7 @@ class LotToolsManager:
             ):
                 return
             if not self.ctx.app.cfg.flag("SellerStatus", "online"):
-                await self.ctx.say("Включите онлайн перед импортом.")
+                await self.ctx.say("Возобновите обработку FunPay в разделе «Автоматизация» перед импортом.")
                 return
             try:
                 for category, rows in plan["groups"].items():
@@ -303,6 +306,7 @@ class LotToolsManager:
         elif action == "menu":
             self.inputs.pop(user, None)
             self.plans.pop(user, None)
+            self.selections.pop(user, None)
             self.imports.pop(user, None)
             self.series.pop(user, None)
             await self.menu()
@@ -314,6 +318,20 @@ class LotToolsManager:
                 else "Отправьте числовой ID подкатегории FunPay.",
                 [[("Отмена", "menu")]],
             )
+        elif action == "select_delete":
+            self.inputs.pop(user, None)
+            self.plans.pop(user, None)
+            lots = self.deletable(await self.ctx.backend.lots())
+            if not lots:
+                await self.ctx.say("Нет обычных лотов для удаления.")
+                return
+            self.selections[user] = {
+                "token": secrets.token_hex(6), "expires": time.time() + 900,
+                "lots": lots, "selected": set(), "page": 0,
+            }
+            await self.selection_page(self.selections[user])
+        elif action.startswith("pick:"):
+            await self.pick_lot(action, user)
         elif action == "clean":
             await self.prepare_delete(user, await self.ctx.backend.lots())
         elif action == "transfer":
@@ -367,7 +385,7 @@ class LotToolsManager:
             ):
                 return
             if not self.ctx.app.cfg.flag("SellerStatus", "online"):
-                await self.ctx.say("Включите онлайн перед импортом.")
+                await self.ctx.say("Возобновите обработку FunPay в разделе «Автоматизация» перед импортом.")
                 return
             if "active" not in plan:
                 await self.ctx.say("Сначала выберите активность новых лотов.")
@@ -387,19 +405,22 @@ class LotToolsManager:
             )
             await self.menu()
         elif action.startswith("confirm_"):
-            plan = self.plans.pop(user, None)
+            plan = self.plans.get(user)
             if not plan or plan["token"] != action[8:] or plan["expires"] < time.time():
                 await self.ctx.say("Подтверждение истекло. Сформируйте список снова.")
                 return
             if not self.ctx.app.cfg.flag("SellerStatus", "online"):
-                await self.ctx.say("Офлайн: удаление не выполняется.")
+                await self.ctx.say("Обработка FunPay на паузе. Удаление не выполняется.")
                 return
-            current = {str(v["id"]) for v in await self.ctx.backend.lots()}
-            if not set(plan["ids"]).issubset(current):
+            self.plans.pop(user, None)
+            current = self.delete_snapshot(self.deletable(await self.ctx.backend.lots()))
+            if any(current.get(key) != row for key, row in plan["snapshot"].items()):
                 await self.ctx.say("Список лотов изменился. Сформируйте план заново.")
                 return
             done = 0
             for lot in plan["ids"]:
+                if not self.ctx.app.cfg.flag("SellerStatus", "online"):
+                    break
                 ok = await self.ctx.app.once(
                     "delete:" + plan["token"] + ":" + lot,
                     lambda lot=lot: self.ctx.backend.delete_lot(int(lot)),
@@ -643,8 +664,77 @@ class LotToolsManager:
             ).encode(),
         )
 
+    @staticmethod
+    def deletable(lots):
+        return list({
+            str(lot["id"]): lot for lot in lots
+            if lot.get("kind") == "common" and str(lot["id"]).isdigit()
+        }.values())
+
+    @staticmethod
+    def delete_snapshot(lots):
+        return {
+            str(lot["id"]): tuple(str(lot.get(field, "")) for field in
+                                  ("category", "description", "price", "currency"))
+            for lot in lots
+        }
+
+    PAGE_SIZE = 8
+
+    async def selection_page(self, plan):
+        lots, selected = plan["lots"], plan["selected"]
+        page, token = plan["page"], plan["token"]
+        start = page * self.PAGE_SIZE
+        last = (len(lots) - 1) // self.PAGE_SIZE
+        rows = []
+        for i in range(start, min(start + self.PAGE_SIZE, len(lots))):
+            lot = lots[i]
+            name = " ".join((lot.get("description") or "Без названия").split())
+            mark = "✅" if i in selected else "⬜"
+            label = f"{mark} #{lot['id']} · {lot['price']} {lot['currency']} · {name[:38]}"
+            rows.append([(label, f"pick:{token}:toggle:{i}")])
+        nav = []
+        if page:
+            nav.append(("‹ Назад", f"pick:{token}:page:{page - 1}"))
+        if page < last:
+            nav.append(("Далее ›", f"pick:{token}:page:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        if selected:
+            rows.append([(f"Проверить выбор ({len(selected)})", f"pick:{token}:review:0")])
+            rows.append([("Снять все отметки", f"pick:{token}:reset:0")])
+        rows.append([("Отмена", "menu")])
+        await self.ctx.card(
+            f"Выберите лоты · {page + 1}/{last + 1}\nОтмечено {len(selected)} из {len(lots)}."
+            "\nВыбор сохраняется между страницами. Удаление потребует подтверждения.",
+            rows,
+        )
+
+    async def pick_lot(self, action, user):
+        plan = self.selections.get(user)
+        parts = action.split(":")
+        if (not plan or plan["expires"] < time.time() or len(parts) != 4
+                or parts[1] != plan["token"] or not parts[3].isdigit()):
+            await self.ctx.say("Выбор устарел. Откройте список заново.")
+            return
+        op, index = parts[2], int(parts[3])
+        lots, selected = plan["lots"], plan["selected"]
+        if op == "page" and index * self.PAGE_SIZE < len(lots):
+            plan["page"] = index
+        elif op == "toggle" and index < len(lots) and index // self.PAGE_SIZE == plan["page"]:
+            selected.symmetric_difference_update({index})
+        elif op == "reset":
+            selected.clear()
+        elif op == "review" and selected:
+            await self.prepare_delete(user, [lots[i] for i in sorted(selected)])
+            return
+        else:
+            return
+        await self.selection_page(plan)
+
     async def prepare_delete(self, user, lots):
-        lots = [lot for lot in lots if lot.get("kind", "common") == "common"]
+        self.selections.pop(user, None)
+        lots = self.deletable(lots)
         if not lots:
             await self.ctx.say("Подходящих лотов нет.")
             return
@@ -653,10 +743,18 @@ class LotToolsManager:
             "token": token,
             "expires": time.time() + 300,
             "ids": [str(v["id"]) for v in lots],
+            "snapshot": self.delete_snapshot(lots),
         }
         await self.export(lots, "delete-plan.json")
+        preview = "\n".join(
+            f"#{lot['id']} · {lot['price']} {lot['currency']} · "
+            + " ".join((lot.get("description") or "Без названия").split())[:80]
+            for lot in lots[:10]
+        )
+        if len(lots) > 10:
+            preview += f"\nЕщё {len(lots) - 10} в файле."
         await self.ctx.card(
-            f"🗑 Удалить {len(lots)} лотов?\nТочный список отправлен выше. Действие необратимо.\nПодтверждение действует 5 минут и только для автора запроса.",
+            f"🗑 Удалить {len(lots)} лотов?\n{preview}\n\nТочный список отправлен выше. Действие необратимо.\nПодтверждение действует 5 минут и только для автора запроса.",
             [
                 [("Удалить перечисленные лоты", "confirm_" + token)],
                 [("Отмена", "menu")],

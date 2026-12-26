@@ -916,10 +916,22 @@ class CommerceRuntime:
                 if not result.get("errors"):
                     self.state.pop("floor_dirty", None)
                     self.save()
-            if self.flag("autodump"):
-                await self.manage_lots("price_lots")
             if self.flag("auto_stock"):
                 await self.manage_lots("stock")
+        if (
+            self.flag("enabled")
+            and self.flag("autodump")
+            and self.app.cfg.flag("SellerStatus", "online")
+            and not self.state.get("sales_suspended")
+            and now >= getattr(self, "next_dump_check", 0)
+        ):
+            self.next_dump_check = now + 30
+            if (
+                Decimal(self.get("purchase_rate_rub", "0")) > 0
+                and Decimal(self.get("unit_cost_usdt", "0")) > 0
+            ):
+                await self.manage_lots("scheduled_prices")
+                self.next_dump_check = now + 5
         return status_error
 
     def extra_operation_cost(self):
@@ -1341,6 +1353,9 @@ class CommerceRuntime:
             )
 
     async def manage_lots(self, action):
+        automatic = action == "scheduled_prices"
+        if automatic:
+            action = "price_lots"
         profile = self.lot_profile()
         if not isinstance(profile, LotProfile):
             raise TypeError("Ожидается LotProfile от плагина")
@@ -1360,7 +1375,7 @@ class CommerceRuntime:
                 return value
 
             result = await self.app.lot_dumper.reprice(
-                profile, floor_for, floor_only=action == "floor"
+                profile, floor_for, floor_only=action == "floor", automatic=automatic
             )
         else:
             result = {"checked": 0, "changed": 0, "errors": 0}
@@ -1428,6 +1443,8 @@ class CommerceRuntime:
                 except Exception:
                     result["errors"] += 1
                     self.log.exception("Ошибка обработки лота %s", spec.lot_id)
+        if automatic and not result["checked"] and not result["errors"]:
+            return result
         self.save()
         if result["changed"] or result["errors"]:
             await self.app.notify(

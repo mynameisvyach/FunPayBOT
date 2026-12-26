@@ -400,20 +400,54 @@ class App(
     def status(self, section, key="enabled"):
         return "🟢" if self.cfg.flag(section, key) else "⚪"
 
+    async def check_presence(self, requested=None):
+        self.visible_online = None
+        try:
+            self.visible_online = await self.fp.presence(requested)
+        except Exception as error:
+            LOG.warning("Не удалось проверить активность FunPay (%s)", type(error).__name__)
+        if requested is not None:
+            self.pending_presence = requested
+        preference = getattr(self, "pending_presence", None)
+        if preference is not None and self.visible_online is preference:
+            self.state.d["funpay_presence"] = preference
+            self.pending_presence = None
+            self.state.save()
+
+    def presence_label(self):
+        return {True: "🟢 Онлайн", False: "⚪ Офлайн", None: "❔ Нет данных"}[
+            getattr(self, "visible_online", None)
+        ]
+
+    async def presence_menu(self, requested=None):
+        await self.check_presence(requested)
+        text = (
+            "Активность FunPay · " + self.presence_label()
+            + "\n\nСтатус в профиле продавца. Смена статуса не ставит бота на паузу. "
+            "Чаты, заказы и автоматизация работают по своим настройкам."
+        )
+        if requested is not None and self.visible_online is not requested:
+            text += "\n\n⚠ Смена статуса не подтверждена. Обновите статус через минуту."
+        await self.card("main", "menu", text, [
+            [("🟢 Войти онлайн", "presence:on"), ("⚪ Выйти офлайн", "presence:off")],
+            [("🔄 Проверить статус", "presence:check")],
+            [("‹ Главное", "menu:main")],
+        ])
+
     async def menu(self, screen="main", *, new_message=False):
         if screen == "finance":
             await self.finances()
             return
         back = [("‹ Главное", "menu:main")]
         if screen == "main":
-            text = f"⚙️ FunPay BOT · {VERSION}\nЧаты FunPay: {'синхронизация включена' if self.cfg.flag('SellerStatus', 'online') else 'приостановлены — включите Онлайн'}\nПлагины: {len(self.plugins)} · Чаты: {sum(k.startswith('chat:') for k in self.state.d['topics'])}"
+            text = f"⚙️ FunPay BOT · {VERSION}\nЧаты FunPay: {'синхронизация включена' if self.cfg.flag('SellerStatus', 'online') else 'на паузе · см. Автоматизацию'}\nПлагины: {len(self.plugins)} · Чаты: {sum(k.startswith('chat:') for k in self.state.d['topics'])}"
             rows = [
                 [("🤖 Автоматизация", "menu:automation"), ("⚙️ Лоты", "lots_menu")],
                 [("🧩 Плагины", "menu:plugins"), ("👤 Профиль", "profile")],
                 [
                     (
-                        f"{self.status('SellerStatus', 'online')} Онлайн / офлайн",
-                        "toggle:SellerStatus:online",
+                        f"Активность FunPay · {self.presence_label()}",
+                        "presence:check",
                     )
                 ],
                 [
@@ -431,6 +465,12 @@ class App(
             rows = (
                 [[(title, "section:" + s)] for s, title in TITLES.items()]
                 + [[("💬 Статус продавца", "menu:status")]]
+                + [[(
+                    "⏸ Приостановить обработку FunPay"
+                    if self.cfg.flag("SellerStatus", "online")
+                    else "▶ Возобновить обработку FunPay",
+                    "processing:toggle",
+                )]]
                 + [back]
             )
         elif screen == "plugins":

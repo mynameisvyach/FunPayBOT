@@ -646,6 +646,28 @@ class FunPayClient(FunPayOperations):
                     )
                 raise
 
+    async def presence(self, online=None):
+        """Apply an explicit choice, then read the account's visible profile status."""
+        def read_presence():
+            from lxml.html import fromstring
+
+            if online is not None:
+                response = self.account.runner_request({
+                    "onlines": "enable" if online else "disable"
+                }).json()
+                if (not isinstance(response, dict) or response.get("error")
+                        or response.get("success") is False
+                        or not isinstance(response.get("objects"), list)):
+                    raise ValueError("FunPay не подтвердил запрос смены активности")
+                self.force_offline = not online
+            profile = self.account.get_user(self.account.id, locale="ru")
+            status = fromstring(profile.html).find_class("media-user-status")
+            if not status or not status[0].text_content().strip():
+                return None
+            return profile.online
+
+        return await self.invoke(read_presence)
+
     async def check_proxy(self, proxy):
         """Проверяет авторизацию через отдельную сессию, не меняя рабочий клиент."""
 
@@ -706,10 +728,14 @@ class FunPayClient(FunPayOperations):
     def make_runner(self):
         from FunPayAPI.updater.runner import Runner
 
+        client = self
+
         class DirectRunner(Runner):
             # This fork's get_result waits on its separate, endless runner_loop.
             # Our adapter already serializes requests: send directly instead.
             def get_result(self, payload):
+                if getattr(client, "force_offline", False):
+                    payload["onlines"] = "disable"
                 return self.account.runner_request(payload)
 
             pending_orders_counter = None
@@ -1163,6 +1189,7 @@ class FunPayClient(FunPayOperations):
                 raise ValueError("Неизвестна комиссия категории")
             return {
                 "price": str(offer.price or 0),
+                "currency": self.account.currency.name,
                 "active": offer.active,
                 "amount": offer.amount,
                 "category": category,

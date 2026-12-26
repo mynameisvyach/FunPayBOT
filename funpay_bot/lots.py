@@ -60,13 +60,36 @@ class LotProfile:
         return result
 
 
+def dump_interval(options):
+    raw = str(options.get("interval", 120))
+    if not raw.isdigit() or not 30 <= int(raw) <= 86400:
+        raise ValueError("Интервал проверки от 30 до 86400 секунд")
+    return int(raw)
+
+
 class CoreLotDumper:
     """Внутренний обработчик лотов; вызывается торговым механизмом без отдельного меню и расписания."""
 
     def __init__(self, app):
         self.app = app
+        self.market = {}
+        self.pause_until = 0
 
-    async def reprice(self, profile, floor_for, *, floor_only=False):
+    async def offers(self, kind, category, automatic):
+        key = (kind, category)
+        now = time.monotonic()
+        self.market = {k: v for k, v in self.market.items() if v[0] > now}
+        if automatic and key in self.market:
+            return self.market[key][1]
+        self.market.pop(key, None)
+        rows = await self.app.fp.lots(category, kind=kind)
+        if automatic:
+            if len(self.market) >= 8:
+                self.market.pop(next(iter(self.market)))
+            self.market[key] = (time.monotonic() + 20, rows)
+        return rows
+
+    async def reprice(self, profile, floor_for, *, floor_only=False, automatic=False):
         if not isinstance(profile, LotProfile):
             raise TypeError("Плагин должен передать LotProfile")
         result = {"checked": 0, "changed": 0, "errors": 0}
@@ -82,11 +105,34 @@ class CoreLotDumper:
             .setdefault(profile.owner, {})
             .setdefault("lot_settings", {})
         )
-        for spec in profile.entries():
-            if spec.options.get("enabled", True) is False:
+        entries = profile.entries()
+        if automatic:
+            now = time.time()
+            last_limit = getattr(getattr(app.fp, "account", None), "last_429_err_time", 0)
+            if now < max(self.pause_until, last_limit + 300):
+                return result
+
+            def due(spec):
+                row = records["last_results"].get(spec.lot_id, {})
+                try:
+                    interval = dump_interval(spec.options)
+                except ValueError:
+                    interval = 120
+                return row.get("at", 0) + max(interval, row.get("backoff", 0))
+
+            entries = sorted(
+                (spec for spec in entries if spec.options.get("enabled", True) and due(spec) <= now),
+                key=due,
+            )[:2]
+            if not entries:
+                return result
+        for spec in entries:
+            if spec.options.get("enabled", True) is False and not floor_only:
                 continue
             key = spec.lot_id
             try:
+                if not floor_only:
+                    dump_interval(spec.options)
                 lock_key = f"chips:{spec.category_id}" if spec.kind == "chips" else key
                 async with app.lot_locks.setdefault(lock_key, asyncio.Lock()):
                     fields = (
@@ -97,6 +143,8 @@ class CoreLotDumper:
                     result["checked"] += 1
                     if str(fields["category"]) != str(spec.category_id):
                         raise ValueError("Категория предложения не совпадает")
+                    if fields.get("currency", "RUB") not in ("RUB", "₽"):
+                        raise ValueError("Для рублёвой себестоимости требуется рублёвая цена")
                     coefficient = Decimal(fields["category_rate"])
                     if not 0 < coefficient <= 1:
                         raise ValueError("Неизвестна комиссия категории")
@@ -114,6 +162,8 @@ class CoreLotDumper:
                     )
                     if not seller_tick.is_finite() or seller_tick <= 0:
                         raise ValueError("Некорректная точность цены")
+                    if spec.kind == "common" and seller_tick % Decimal("0.01"):
+                        raise ValueError("Цена обычного лота задаётся в копейках")
                     floor = (floor / seller_tick).to_integral_value(
                         rounding=ROUND_CEILING
                     ) * seller_tick
@@ -125,6 +175,12 @@ class CoreLotDumper:
                         "keywords": state.get("keywords", ""),
                     }
                     rules.update(spec.options)
+                    rules["kind"] = spec.kind
+                    if rules.get("currency", "RUB") not in ("RUB", "₽"):
+                        raise ValueError("Валюта лота расходится с расчётом себестоимости")
+                    rules["currency"] = "RUB"
+                    if spec.kind == "chips":
+                        rules.setdefault("tick", str(seller_tick))
                     state.update(
                         min=str(floor),
                         match_quantity=spec.quantity,
@@ -137,19 +193,20 @@ class CoreLotDumper:
                     else:
                         cache_key = (spec.kind, spec.category_id)
                         if cache_key not in cache:
-                            cache[cache_key] = await app.fp.lots(
-                                spec.category_id, kind=spec.kind
-                            )
+                            cache[cache_key] = await self.offers(*cache_key, automatic)
                         offers = cache[cache_key]
                         if spec.kind == "chips":
-                            suffix = key.split("-")[3:]
+                            suffix = key.split("-")[1:]
                             offers = [
                                 offer
                                 for offer in offers
                                 if len(str(offer.get("id", "")).split("-")) >= 4
-                                and str(offer["id"]).split("-")[3:] == suffix
+                                and str(offer["id"]).split("-")[1:] == suffix
                             ]
-                        if rules.get("maximum"):
+                        maximum = Decimal(str(rules.get("maximum", 0)))
+                        if not maximum.is_finite() or maximum < 0:
+                            raise ValueError("Некорректный максимум")
+                        if maximum:
                             rules["maximum"] = str(
                                 Decimal(str(rules["maximum"])) / coefficient
                             )
@@ -157,6 +214,7 @@ class CoreLotDumper:
                             offers,
                             rules,
                             floor / coefficient,
+                            current=Decimal(str(fields["price"])) / coefficient,
                             own_name=app.seller_name(),
                             quantity=spec.quantity if spec.kind == "common" else None,
                             parse_quantity=profile.parse_quantity,
@@ -168,28 +226,44 @@ class CoreLotDumper:
                             )
                             * seller_tick,
                         )
-                        if spec.options.get("maximum"):
+                        if not stats["matched"] and not maximum:
+                            # Keep the exact seller price without a commission round trip.
+                            price = max(floor, Decimal(str(fields["price"])))
+                        if maximum:
                             maximum = (
                                 Decimal(str(spec.options["maximum"])) / seller_tick
                             ).to_integral_value(rounding=ROUND_FLOOR) * seller_tick
                             if maximum < floor:
                                 raise ValueError("Максимум ниже защитной цены")
                             price = min(price, maximum)
-                        records["last_results"][key] = {
-                            "at": time.time(),
-                            "price": str(price),
-                            "kind": spec.kind,
-                            **stats,
-                        }
+                    if not app.cfg.flag("SellerStatus", "online"):
+                        break
                     if price != Decimal(str(fields["price"])):
                         if spec.kind == "chips":
                             await app.fp.chip_update(spec.category_id, key, price=price)
                         else:
                             await app.fp.lot_update(int(key), price=price)
                         result["changed"] += 1
-            except Exception:
+                    if not floor_only:
+                        records["last_results"][key] = {
+                            "at": time.time(), "price": str(price), "kind": spec.kind, **stats,
+                        }
+            except Exception as error:
                 result["errors"] += 1
                 LOG.exception("Ошибка воркера лотов %s: %s", profile.owner, key)
+                if not floor_only:
+                    previous = records["last_results"].get(key, {})
+                    records["last_results"][key] = {
+                        "at": time.time(), "error": type(error).__name__,
+                        "backoff": min(3600, max(240, previous.get("backoff", 0) * 2)),
+                    }
+                    if getattr(getattr(error, "response", None), "status_code", None) == 429:
+                        self.pause_until = time.time() + 300
+                        break
+            if automatic and getattr(getattr(app.fp, "account", None), "last_429_err_time", 0):
+                self.pause_until = max(self.pause_until, app.fp.account.last_429_err_time + 300)
+                if self.pause_until > time.time():
+                    break
         records["health"] = {"at": time.time(), **result}
         app.state.save()
         return result

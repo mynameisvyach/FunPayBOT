@@ -19,7 +19,7 @@ from .commerce import CommercePlugin
 from .finance import money
 from .framework import configured_plugin_names, load_plugin_module, plugin_capability
 from .lot_tools import LotToolsManager
-from .lots import LotProfile
+from .lots import LotProfile, dump_interval
 from .storage import atomic_write
 
 
@@ -388,6 +388,7 @@ class ManagementFeatures:
             if self.tools_manager:
                 self.tools_manager.inputs.pop(user, None)
                 self.tools_manager.plans.pop(user, None)
+                self.tools_manager.selections.pop(user, None)
                 self.tools_manager.imports.pop(user, None)
             return False
         pending = self.service_state().get(user)
@@ -439,6 +440,36 @@ class ManagementFeatures:
             self.service_pending.pop(user, None)
             await self.withdraw_menu()
             return True
+        if kind == "dump_setting":
+            name, key, field = pending["plugin"], pending["key"], pending["field"]
+            plugin = self.plugins.get(name) or self.dormant_plugins.get(name)
+            if not plugin:
+                self.service_state().pop(user, None)
+                return True
+            raw = message.get("text", "").strip()
+            try:
+                if not raw or len(raw) > 500:
+                    raise ValueError("Введите от 1 до 500 символов.")
+                if field in ("keywords", "exclude_keywords"):
+                    value = "" if raw == "-" else raw
+                elif field in ("only_sellers", "excluded_sellers"):
+                    value = [] if raw == "-" else [v.strip() for v in raw.split(",") if v.strip()]
+                elif field == "interval":
+                    value = dump_interval({"interval": raw})
+                else:
+                    value = Decimal(raw.replace(",", "."))
+                    if (not value.is_finite() or value < 0
+                            or (field in ("step", "tick") and not value)
+                            or (field == "minimum_rating" and value > 5)):
+                        raise ValueError("Значение вне допустимого диапазона.")
+                    value = str(value)
+                self.save_dump_option(plugin, key, field, value)
+            except (ValueError, ArithmeticError):
+                await self.say("main", "Проверьте значение и повторите ввод.")
+                return True
+            self.service_state().pop(user, None)
+            await self.dump_screen(name, key)
+            return True
         if kind == "lot_setting":
             plugin = self.plugins.get(pending["plugin"]) or self.dormant_plugins.get(
                 pending["plugin"]
@@ -473,6 +504,8 @@ class ManagementFeatures:
                         plugin.parse_quantity,
                     )
                     entries = profile.entries()
+                    for entry in entries:
+                        dump_interval(entry.options)
                     if any(
                         not plugin.valid_quantity(entry.quantity) for entry in entries
                     ):
@@ -819,6 +852,8 @@ class ManagementFeatures:
         elif data.startswith("lot_source:"):
             name = data[11:]
             await self.central_lot_menu(name)
+        elif data.startswith("dump:"):
+            await self.dump_callback(data, user)
         elif data.startswith("lot_action:"):
             _, name, action = data.split(":", 2)
             plugin = self.plugins.get(name) or self.dormant_plugins.get(name)
@@ -831,6 +866,10 @@ class ManagementFeatures:
                 "deactivate",
                 "stock",
             ) and hasattr(plugin, "manage_lots"):
+                if action == "price_lots" and name not in self.plugins:
+                    raise ValueError("Сначала запустите торговый плагин.")
+                if action == "price_lots" and not self.cfg.flag("SellerStatus", "online"):
+                    raise ValueError("Обработка FunPay на паузе.")
                 await plugin.manage_lots(action)
             elif action in ("autodump", "auto_stock") and hasattr(plugin, "flag"):
                 plugin.config["Plugin"][action] = str(not plugin.flag(action)).lower()
@@ -844,15 +883,12 @@ class ManagementFeatures:
                         offer["category"]
                     ) != str(profile.category_id):
                         continue
+                    key = str(offer["id"])
+                    if key in lots:
+                        continue
                     quantity = plugin.parse_quantity(offer.get("description", ""))
                     if quantity:
-                        lots[str(offer["id"])] = quantity
-                        plugin.state.setdefault("lot_settings", {}).setdefault(
-                            str(offer["id"]), {}
-                        ).update(
-                            keywords=offer.get("description", ""),
-                            match_quantity=quantity,
-                        )
+                        lots[key] = quantity
                 plugin.config["Plugin"]["managed_lots"] = json.dumps(lots)
                 plugin.save_config()
                 plugin.save()
@@ -943,6 +979,121 @@ class ManagementFeatures:
             return False
         return True
 
+    DUMP_FIELDS = {
+        "interval": ("Интервал, сек", "От 30 до 86400 секунд."),
+        "minimum": ("Минимум", "Нижняя цена продавца в ₽. 0 — только защита по себестоимости."),
+        "maximum": ("Максимум", "Верхняя цена продавца в ₽. 0 — без ограничения."),
+        "step": ("Шаг", "На сколько ₽ снижать видимую цену относительно конкурента."),
+        "tick": ("Округление", "Кратность видимой цены в ₽, например 0.01."),
+        "keywords": ("Слова", "Слова через |. Для очистки отправьте минус."),
+        "exclude_keywords": ("Стоп-слова", "Исключить при любом совпадении. Разделитель |, минус очищает."),
+        "minimum_rating": ("Рейтинг от", "От 0 до 5."),
+        "only_sellers": ("Только продавцы", "Ники через запятую. Минус очищает список."),
+        "excluded_sellers": ("Исключить продавцов", "Ники через запятую. Минус очищает список."),
+    }
+
+    def save_dump_option(self, plugin, key, field, value):
+        lots = json.loads(plugin.get("managed_lots", "{}"))
+        if key not in lots:
+            raise ValueError("Лот больше не управляется плагином.")
+        item = lots[key]
+        if not isinstance(item, dict):
+            item = lots[key] = {"quantity": item}
+        item[field] = value
+        cap = Decimal(str(item.get("maximum", 0)))
+        if cap and cap < Decimal(str(item.get("minimum", 0))):
+            raise ValueError("Максимум ниже минимума.")
+        plugin.config["Plugin"]["managed_lots"] = json.dumps(lots, ensure_ascii=False)
+        plugin.save_config()
+
+    async def dump_callback(self, data, user):
+        _, name, op, key = data.split(":", 3)
+        plugin = self.plugins.get(name) or self.dormant_plugins.get(name)
+        if not plugin or not hasattr(plugin, "lot_profile"):
+            return
+        if op == "page":
+            await self.dump_screen(name, page=int(key))
+            return
+        entry = next((e for e in plugin.lot_profile().entries() if e.lot_id == key), None)
+        if not entry:
+            await self.dump_screen(name)
+            return
+        if op in self.DUMP_FIELDS:
+            title, hint = self.DUMP_FIELDS[op]
+            self.service_state()[user] = {
+                "kind": "dump_setting", "plugin": name, "key": key, "field": op,
+                "expires": time.time() + 300,
+            }
+            await self.card("main", "menu", f"#{key} · {title}\n{hint}",
+                            [[("Отмена", f"dump:{name}:open:{key}")]])
+            return
+        if op in ("enabled", "ignore_offline", "match_quantity"):
+            self.save_dump_option(plugin, key, op, not entry.options.get(op, True))
+        elif op == "mode":
+            mode = "any" if entry.options.get("keyword_mode", "all") == "all" else "all"
+            self.save_dump_option(plugin, key, "keyword_mode", mode)
+        await self.dump_screen(name, key)
+
+    async def dump_screen(self, name, key=None, page=0):
+        plugin = self.plugins.get(name) or self.dormant_plugins.get(name)
+        if not plugin:
+            return
+        entries = plugin.lot_profile().entries()
+        prefix = "dump:" + name + ":"
+        index = next((i for i, e in enumerate(entries) if e.lot_id == key), None)
+        if index is None:
+            last = max(0, (len(entries) - 1) // 8)
+            page = max(0, min(page, last))
+            text = (f"📉 Демпер · {page + 1}/{last + 1}\n"
+                    "Выберите лот торгового плагина. Изменения применятся при следующей проверке.")
+            if not entries:
+                text += "\nСначала добавьте лоты в менеджере."
+            rows = [[(f"#{e.lot_id} · {e.quantity} шт. · {e.kind}", prefix + "open:" + e.lot_id)]
+                    for e in entries[page * 8:page * 8 + 8]]
+            nav = []
+            if page:
+                nav.append(("‹ Назад", prefix + "page:" + str(page - 1)))
+            if page < last:
+                nav.append(("Далее ›", prefix + "page:" + str(page + 1)))
+            if nav:
+                rows.append(nav)
+            rows.append([("‹ Лоты", "lot_source:" + name)])
+        else:
+            e = entries[index]
+            state = plugin.state.get("lot_settings", {}).get(key, {})
+            tick = e.options.get("seller_tick", "0.0001") if e.kind == "chips" else "0.01"
+            values = dict(interval=120, minimum=0, maximum=0, tick=tick,
+                          step=e.options.get("tick", tick) if e.kind == "chips" else "0.5",
+                          minimum_rating=3, keywords=state.get("keywords", ""))
+            values.update(e.options)
+            result = self.state.d.get("lot_worker", {}).get(name, {}).get("last_results", {}).get(key, {})
+            text = f"📉 #{key} · {e.kind} · {e.quantity} шт.\nЗащитный минимум: {state.get('min', '—')} ₽"
+            if result.get("at"):
+                from .metadata import human_time
+                text += "\nПроверка: " + human_time(self.cfg, result["at"])
+                if result.get("error"):
+                    text += "\nОшибка: " + result["error"]
+                else:
+                    text += f"\nЦена продавца: {result['price']} ₽ · конкурентов: {result['matched']}"
+            buttons = []
+            for field, (title, _) in self.DUMP_FIELDS.items():
+                value = values.get(field)
+                if isinstance(value, list):
+                    value = ", ".join(value)
+                label = str(value)[:150] if value not in (None, "") else "—"
+                text += f"\n{title}: {label}"
+                buttons.append((title, prefix + field + ":" + key))
+            rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+            rows.append([("Искать " + ("все слова" if values.get("keyword_mode", "all") == "all"
+                                         else "любое слово"), prefix + "mode:" + key)])
+            for field, label in (("enabled", "Демпинг лота"), ("ignore_offline", "Пропускать офлайн"),
+                                 ("match_quantity", "Сверять количество")):
+                if field != "match_quantity" or e.kind == "common":
+                    rows.append([(("🟢 " if values.get(field, True) else "⚪ ") + label,
+                                  prefix + field + ":" + key)])
+            rows.append([("‹ К списку", prefix + "page:" + str(index // 8))])
+        await self.card("main", "menu", text, rows)
+
     async def central_lot_menu(self, name):
         if name == "lot_tools":
             await self.lot_tools_manager().menu()
@@ -985,6 +1136,7 @@ class ManagementFeatures:
                 (title, f"lot_action:{name}:{action}") for title, action in actions
             ]
             rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+            rows.append([("📉 Настройки демпера по лотам", f"dump:{name}:page:0")])
         else:
             await self.lot_tools_manager().menu()
             return

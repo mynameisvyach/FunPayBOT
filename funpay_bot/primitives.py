@@ -158,11 +158,12 @@ class UniversalDumper:
 
     @staticmethod
     def choose(
-        offers, settings, floor, *, own_name="", quantity=None, parse_quantity=None
+        offers, settings, floor, *, own_name="", quantity=None, parse_quantity=None, current=None
     ):
         floor = Decimal(str(floor))
-        step = Decimal(str(settings.get("step", "0.5")))
-        tick = Decimal(str(settings.get("tick", "0.01")))
+        chips = settings.get("kind") == "chips"
+        tick = Decimal(str(settings.get("tick", "0.0001" if chips else "0.01")))
+        step = Decimal(str(settings.get("step", tick if chips else "0.5")))
         if (
             not floor.is_finite()
             or floor <= 0
@@ -172,15 +173,21 @@ class UniversalDumper:
             or tick <= 0
         ):
             raise ValueError("Минимум, шаг и точность должны быть положительными")
-        floor = (floor / tick).to_integral_value(rounding=ROUND_CEILING) * tick
         maximum = Decimal(str(settings.get("maximum", "0")))
         if not maximum.is_finite() or maximum < 0 or maximum and maximum < floor:
             raise ValueError("Максимум ниже защитной цены")
-        keywords = [
-            v.strip().casefold().replace("ё", "е")
-            for v in str(settings.get("keywords", "")).split("|")
-            if v.strip()
-        ]
+        def words(key):
+            return [
+                " ".join(v.casefold().replace("ё", "е").split())
+                for v in str(settings.get(key, "")).split("|") if v.strip()
+            ]
+
+        keywords = words("keywords")
+        excluded = words("exclude_keywords")
+        mode = settings.get("keyword_mode", "all")
+        if mode not in ("all", "any"):
+            raise ValueError("Режим ключевых слов должен быть all или any")
+        matches = all if mode == "all" else any
         friends = {str(v).casefold() for v in settings.get("excluded_sellers", [])}
         targets = {str(v).casefold() for v in settings.get("only_sellers", [])}
         currency = settings.get("currency", "RUB")
@@ -218,7 +225,10 @@ class UniversalDumper:
             description = " ".join(
                 str(offer.get("description", "")).casefold().replace("ё", "е").split()
             )
-            if keywords and not all(k in description for k in keywords):
+            if any(k in description for k in excluded):
+                reject("excluded_keywords")
+                continue
+            if keywords and not matches(k in description for k in keywords):
                 reject("keywords")
                 continue
             if (
@@ -236,14 +246,17 @@ class UniversalDumper:
             if price < floor:
                 reject("below_floor")
                 continue
+            if maximum and price > maximum:
+                reject("above_maximum")
+                continue
             values.append(price)
         if values:
-            target = min(values) - step
+            target = ((min(values) - step) / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+        elif maximum:
+            target = maximum
+        elif current is not None:
+            target = Decimal(str(current))
         else:
-            target = maximum if maximum else floor
-        target = max(
-            floor, (target / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
-        )
-        if maximum:
-            target = min(target, maximum)
+            raise ValueError("Нужна текущая цена при отсутствии конкурентов и максимума")
+        target = max(floor, target)
         return target, {"matched": len(values), "rejected": rejected}

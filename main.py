@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Точка запуска FunPay BOT и единственное место задания версии проекта."""
 
-VERSION = "v1.62"
+VERSION = "v1.63"
 
 
 def launch():

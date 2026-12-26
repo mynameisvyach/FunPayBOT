@@ -142,7 +142,7 @@ class ChatsMixin:
         self.record_human_activity("Telegram")
         if not self.cfg.flag("SellerStatus", "online"):
             await self.send_receipt(
-                topic, message, "❌ Не отправлено (бот в режиме офлайн)"
+                topic, message, "❌ Не отправлено (обработка FunPay на паузе)"
             )
             return
         text = message.get("text", "")
