@@ -142,6 +142,8 @@ class State:
                     stats.pop(key)
                     removed += 1
         for order, row in list(self.d.get("order_cards", {}).items()):
+            if row.get("recovered_notice"):
+                continue
             if row.get("status") not in ("CLOSED", "REFUNDED") or order in busy_orders:
                 continue
             if row.get("rendered_revision") != row.get("revision"):

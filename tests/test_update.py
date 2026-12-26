@@ -38,10 +38,10 @@ class UpdateTests(unittest.TestCase):
 
     def test_manual_update_then_noop(self):
         updater.update(self.root)
-        backup, = self.root.parent.glob("FunPayBOT-backup-*")
+        self.assertFalse(list(self.root.parent.glob("FunPayBOT-backup-*")))
+        self.assertFalse(list(self.root.parent.glob(".funpay-update-*")))
         for name in self.personal:
-            for folder in (backup, self.root):
-                self.assertEqual((folder / name).read_text(), "local")
+            self.assertEqual((self.root / name).read_text(), "local")
         self.assertEqual((self.root / "funpay_bot/bootstrap.py").read_text(), "archive")
         updater.update(self.root)
         self.runner.action.assert_called_once_with("Stop")

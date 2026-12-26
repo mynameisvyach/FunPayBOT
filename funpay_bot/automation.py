@@ -16,42 +16,6 @@ from .logging_setup import plugin_logger
 from .metadata import LOG, human_time
 
 
-class TicketClassifier:
-    # Deliberately lexical: no external service and no claim of semantic understanding.
-    patterns = (
-        r"не\s+(?:работ\w*|могу\w*\s+(?:зайти|войти|вход|авториз\w*)|(?:за|во)ход\w*|(?:за|во)йти|приш\w*|приход\w*|дош\w*|получ\w*|начисл\w*|отправ\w*|зачисл\w*|запуска\w*|открыва\w*)",
-        r"не\s+туда|не\s+тому|не\s+тот\s+(?:аккаунт|получатель)|ошиб\w*|неверн\w*|неправильн\w*",
-        r"проблем\w*|претензи\w*|возврат\w*|верни\w*\s+(?:деньг\w*|средств\w*)|обман\w*|скам\w*|заблок\w*|нерабоч\w*",
-        r"doesn.?t\s+work|not\s+(?:working|received|arrived)|can.?t\s+(?:log\s*in|login|access)|wrong\s+(?:account|recipient)|error|refund|scam",
-    )
-
-    @classmethod
-    def reasons(cls, messages):
-        result = []
-        for message in messages:
-            if (
-                message.get("seller")
-                or message.get("system")
-                or message.get("employee")
-            ):
-                continue
-            text = " ".join(
-                str(message.get("text", "")).casefold().replace("ё", "е").split()
-            )
-            for pattern in cls.patterns:
-                match = re.search(pattern, text)
-                if match:
-                    result.append(
-                        {
-                            "message_id": message.get("id"),
-                            "match": match.group(0),
-                            "text": str(message.get("text", ""))[:600],
-                        }
-                    )
-                    break
-        return result
-
-
 class ReleaseFeatures:
     async def rmthub_statistics(self, refresh=False):
         if not self.cfg.flag("Statistics", "rmthub_enabled"):
@@ -539,32 +503,41 @@ class ReleaseFeatures:
                 )
                 self.cfg.set("AutoWithdraw", "method_kind", spec["kind"])
             await self.withdraw_menu()
-        elif data == "profile":
-            result = await self.fp.profile()
+        elif data in ("profile", "profile_more", "profile_refresh"):
+            result = await self.fp.profile(data == "profile_more", data == "profile_refresh")
             if self.cfg.flag("Finance", "hold_enabled"):
-                due = [
-                    row["confirmed_at"] + 48 * 3600
-                    for row in self.state.d["ledger"].values()
-                    if row.get("status") == "CLOSED"
-                    and row.get("currency") == "RUB"
-                    and row.get("kind") != "direct"
-                    and row.get("confirmed_at")
-                    and row["confirmed_at"] + 48 * 3600 > time.time()
-                ]
-                result += "\n\nЛокальная задержка: 48 часов."
-                if due:
-                    result += (
-                        " Ближайшее известное освобождение: "
-                        + human_time(self.cfg, min(due))
-                        + ". Фактический доступ проверяется на FunPay."
-                    )
+                now = time.time()
+                result += "\n\nПрогноз по журналу · задержка 48 ч"
+                buckets = {1: {}, 24: {}, 48: {}}
+                for row in self.state.d["ledger"].values():
+                    if (row.get("status") != "CLOSED" or row.get("kind") == "direct"
+                            or not row.get("confirmed_at")):
+                        continue
+                    remaining = row["confirmed_at"] + 48 * 3600 - now
+                    credit = money(row["credit"]) - money(row.get("withdrawn", 0))
+                    if remaining <= 0 or credit <= 0:
+                        continue
+                    currency = row.get("currency", "RUB")
+                    for hours, group in buckets.items():
+                        if remaining <= hours * 3600:
+                            group[currency] = group.get(currency, Decimal(0)) + credit
+                for hours, group in buckets.items():
+                    result += f"\nВ течение {hours} ч · " + (", ".join(
+                        f"+{amount:.2f} {currency}" for currency, amount in sorted(group.items())
+                    ) or "—")
+                result += "\nСуммы накопительные. Доступность определяет FunPay."
             else:
-                result += "\n\nЛокальный таймер задержки выключен; доступность определяет FunPay."
+                result += "\n\nТаймер задержки выключен."
+            extra = []
+            if not getattr(self.fp, "sales_period_cache", {}).get("complete", True):
+                extra.append([("Ещё 5 страниц продаж", "profile_more")])
             await self.card(
                 "main",
                 "menu",
                 result,
                 [
+                    [("🔄 Обновить профиль", "profile_refresh")],
+                    *extra,
                     [("🌐 RMTHub · статистика", "rmthub")],
                     [("⚖ Ограничения", "rating")],
                     [("‹ Главное", "menu:main")],

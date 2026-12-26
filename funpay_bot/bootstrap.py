@@ -92,7 +92,12 @@ async def live(cfg, state):
                             "Офлайн: новые события FunPay не запрашиваются; Telegram продолжает работать"
                         )
                     if online:
-                        events = await fp.poll()
+                        try:
+                            events = await fp.poll()
+                        except Exception:
+                            events = []
+                            app.counts["errors"] += 1
+                            LOG.exception("Ошибка опроса FunPay")
                         async with app.lock:
                             if app.restart_requested:
                                 return
@@ -103,9 +108,18 @@ async def live(cfg, state):
                                     state.d["inbox"].setdefault(event["id"], event)
                             if events:
                                 state.save()
+                            try:
+                                await app.reconcile_sales()
+                            except Exception:
+                                LOG.exception("Сверка продаж отложена")
+                            recovered = 0
                             for key, event in list(state.d["inbox"].items()):
                                 if event.get("due", 0) > time.time():
                                     continue
+                                if event.get("kind") == "paid_card":
+                                    if recovered >= 2:
+                                        continue
+                                    recovered += 1
                                 try:
                                     if await app.handle_event(event) is False:
                                         continue

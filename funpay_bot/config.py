@@ -23,7 +23,25 @@ def text(value):
     return str(value)
 
 
-def load_parser(path, defaults):
+def schema_value(value, default):
+    """Use the declared type, keeping identifiers, template names and secrets intact."""
+    if default in ("true", "false"):
+        flag = configparser.ConfigParser.BOOLEAN_STATES.get(str(value).lower())
+        return default if flag is None else text(flag)
+    if default in ("{}", "[]"):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return default
+        return text(value) if isinstance(value, type(json.loads(default))) else default
+    if isinstance(default, str) and not default.startswith("{"):
+        if value is None or isinstance(value, (dict, list)):
+            return default
+    return text(value)
+
+
+def load_parser(path, defaults, *, strict=False):
     parser = configparser.ConfigParser(interpolation=None)
     parser.read_dict(defaults)
     path = Path(path)
@@ -36,17 +54,34 @@ def load_parser(path, defaults):
         raise ValueError("Настройки должны быть JSON-объектом")
     names = {s.casefold(): s for s in parser.sections()}
     for section, values in raw.items():
+        if strict and section.casefold() not in names:
+            continue
         if not isinstance(values, dict):
             raise ValueError("Раздел настроек должен быть объектом: " + section)
         name = names.get(section.casefold(), section)
         if name not in parser:
             parser[name] = {}
         for key, value in values.items():
-            parser[name][key.lower()] = text(value)
+            key = key.lower()
+            if strict:
+                if key not in parser[name]:
+                    continue
+                default = parser[name][key]
+                if name in ("REVIEWREPLY", "REVIEWCHATREPLY") and key.isdigit():
+                    if not isinstance(value, dict):
+                        continue
+                    fields = {k.lower(): v for k, v in value.items()}
+                    value = {
+                        "enable": schema_value(fields.get("enable"), "false") == "true",
+                        "text": schema_value(fields.get("text"), ""),
+                    }
+                parser[name][key] = schema_value(value, default)
+            else:
+                parser[name][key] = text(value)
     return parser
 
 
-def settings_payload(parser):
+def settings_payload(parser, *, core=False):
     result = {}
     for section in parser.sections():
         values = {}
@@ -60,6 +95,10 @@ def settings_payload(parser):
                 )
             except (ValueError, TypeError):
                 typed = value
+            if core and section in DEFAULTS and key in DEFAULTS[section]:
+                default = DEFAULTS[section][key]
+                if default not in ("true", "false") and not default.startswith(("{", "[")):
+                    typed = value
             if key.lower() in {"items", "commands", "lot_greetings"} and isinstance(
                 typed, dict
             ):
@@ -175,6 +214,12 @@ for _section, _values in {
     DEFAULTS[_section].update(_values)
 
 
+for _section, _count in (("REVIEWREPLY", 5), ("REVIEWCHATREPLY", 6)):
+    DEFAULTS[_section].update({
+        str(n): '{"enable": false, "text": ""}' for n in range(1, _count + 1)
+    })
+
+
 def is_placeholder(value):
     raw = str(value or "").strip()
     return bool(
@@ -187,10 +232,10 @@ def is_placeholder(value):
 class Config:
     def __init__(self, path: Path):
         self.path = Path(path)
-        needs_write = not self.path.exists()
-        self.c = load_parser(self.path, DEFAULTS)
-        if needs_write:
-            atomic_write(self.path, settings_payload(self.c))
+        self.c = load_parser(self.path, DEFAULTS, strict=True)
+        payload = settings_payload(self.c, core=True)
+        if not self.path.exists() or self.path.read_text(encoding="utf-8") != payload:
+            atomic_write(self.path, payload)
 
     def get(self, section, key, default=""):
         return self.c.get(section, key, fallback=default)
@@ -217,7 +262,7 @@ class Config:
             str(value).lower() if isinstance(value, bool) else str(value)
         )
         try:
-            atomic_write(self.path, settings_payload(self.c))
+            atomic_write(self.path, settings_payload(self.c, core=True))
         except Exception:
             self.c = old
             raise

@@ -23,9 +23,11 @@ from .storage import atomic_write
 class PluginConfigStore:
     """Хранит JSON-настройки и предоставляет доступ к разделам через ConfigParser."""
 
-    def __init__(self, path, defaults=None):
+    def __init__(self, path, defaults=None, *, strict=False):
         self.path = Path(path).with_suffix(".json")
-        self.data = load_parser(self.path, defaults or {"Plugin": {}, "Provider": {}})
+        if strict and not defaults:
+            raise ValueError("Для синхронизации нужна полная схема настроек")
+        self.data = load_parser(self.path, defaults or {"Plugin": {}, "Provider": {}}, strict=strict)
         self.save()
 
     def save(self):
@@ -477,9 +479,9 @@ class PluginContext:
         self.app, self.id = app, plugin_id
         self.logger = plugin_logger(app.cfg, app.state.path.parent, plugin_id)
 
-    def config_store(self, defaults=None):
+    def config_store(self, defaults=None, *, strict=False):
         return PluginConfigStore(
-            self.app.cfg.path.parent / "plugins" / self.id / "config.json", defaults
+            self.app.cfg.path.parent / "plugins" / self.id / "config.json", defaults, strict=strict
         )
 
     @property

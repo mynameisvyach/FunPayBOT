@@ -164,7 +164,7 @@ def update(root, *, prepared=None):
     if modified:
         print("Будут заменены локальные правки:", ", ".join(sorted(modified)))
     print(
-        "Сохраняю config.json, data и plugins. Перед заменой будет создана резервная копия."
+        "Сохраняю настройки, данные и плагины. Постоянная копия не создаётся."
     )
     if prepared is not None and modified:
         raise RuntimeError(
@@ -183,8 +183,7 @@ def update(root, *, prepared=None):
     if status not in {"running", "activating", "absent", "stopped", "internal"}:
         raise RuntimeError("Не удалось определить состояние службы.")
     running = status in {"running", "activating"}
-    backup = Path(tempfile.mkdtemp(prefix="FunPayBOT-backup-", dir=root.parent))
-    print(f"Резервная копия: {backup}. Не публикуйте её.")
+    rollback = Path(tempfile.mkdtemp(prefix=".funpay-update-", dir=root.parent))
     applied = []
     moved_env = False
     created_env = False
@@ -204,25 +203,9 @@ def update(root, *, prepared=None):
                     time.sleep(0.3)
         try:
 
-            def ignore(directory, names):
-                skip = {"__pycache__"}
-                if Path(directory) == root:
-                    skip.update({".venv", ".git"})
-                if Path(directory) == root / "data":
-                    skip.add("process.lock")
-                return skip
-
-            # Keep the private permissions created by mkdtemp on the backup root.
-            for item in root.iterdir():
-                if item.name in ignore(root, []):
-                    continue
-                if item.is_dir() and not item.is_symlink():
-                    shutil.copytree(
-                        item, backup / item.name, symlinks=True, ignore=ignore
-                    )
-                else:
-                    shutil.copy2(item, backup / item.name, follow_symlinks=False)
             for name in changed + removed + [MARKER]:
+                if (root / name).is_file():
+                    replace(root / name, rollback / name)
                 if name in removed:
                     (root / name).unlink()
                 else:
@@ -231,7 +214,7 @@ def update(root, *, prepared=None):
             if "requirements.txt" in changed:
                 env = root / ".venv"
                 if env.exists():
-                    env.rename(backup / ".venv")
+                    env.rename(rollback / ".venv")
                     moved_env = True
                 created_env = True
                 base_python = getattr(sys, "_base_executable", None) or sys.executable
@@ -272,20 +255,22 @@ def update(root, *, prepared=None):
         if attempted:
             runner.action("Stop")
         for name in reversed(applied):
-            if (backup / name).is_file():
-                replace(backup / name, root / name)
+            if (rollback / name).is_file():
+                replace(rollback / name, root / name)
             else:
                 (root / name).unlink(missing_ok=True)
         if created_env and (root / ".venv").exists():
-            (root / ".venv").rename(backup / "failed-venv")
+            (root / ".venv").rename(rollback / "failed-venv")
         if moved_env:
-            (backup / ".venv").rename(root / ".venv")
+            (rollback / ".venv").rename(root / ".venv")
         print("Обновление прервано. Возвращены прежние файлы программы.")
+        shutil.rmtree(rollback, ignore_errors=True)
         if running:
             runner.start()
         raise
+    shutil.rmtree(rollback, ignore_errors=True)
     if prepared is not None:
-        return backup
+        return
     print("Обновление завершено.")
     if running:
         print("Бот перезапущен. Проверьте /menu в группе.")

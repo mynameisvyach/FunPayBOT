@@ -76,7 +76,7 @@ async def check_once(app):
         if not revision or app.restart_requested:
             return
         nonce = secrets.token_hex(8)
-        text = f"⬆️ Доступно обновление FunPay BOT · {revision[:8]}\nПеред установкой бот создаст копию и перезапустится."
+        text = f"⬆️ Доступно обновление FunPay BOT · {revision[:8]}\nБот перезапустится. При необходимости выгрузите копию через /backup до установки."
         buttons = [
             {"text": "Установить", "callback_data": "upgrade:install:" + nonce},
             {"text": "Позже", "callback_data": "upgrade:later:" + nonce},
@@ -163,7 +163,7 @@ async def upgrade_callback(app, data, user, topic, message):
             app.state.prepared_update = (staging, source)
             staging = None
             app.restart_requested = True
-        await status("Обновление загружено. Сохраняю копию и перезапускаю бота…")
+        await status("Обновление загружено. Перезапускаю бота…")
     except Exception:
         LOG.exception("Не удалось подготовить обновление")
         await status("⚠️ Не удалось загрузить обновление. Бот продолжает работать.")
@@ -178,8 +178,8 @@ def apply_prepared(state):
     os.environ["FUNPAYBOT_UPDATE_RESULT"] = "error"
     try:
         with staging, update_lock(ROOT):
-            backup = update(ROOT, prepared=source)
-            LOG.info("Обновление установлено. Резервная копия: %s", backup)
+            update(ROOT, prepared=source)
+            LOG.info("Обновление установлено.")
             os.environ["FUNPAYBOT_UPDATE_RESULT"] = "ok"
     except Exception:
         LOG.exception("Не удалось установить обновление")

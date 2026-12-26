@@ -423,7 +423,7 @@ class App(
                     )
                 ],
                 [("💰 Финансы", "menu:finance")],
-                [("📊 Отчёт", "report")],
+                [("📊 Отчёт", "report"), ("💾 Рез. копии", "service:backup_menu")],
                 [("📋 Логи", "logs_menu"), ("🔔 Уведомления", "notifications_menu")],
             ]
         elif screen == "automation":

@@ -390,37 +390,108 @@ class ChatsMixin:
                     row["mirrored"] = True
             self.state.save()
 
+    def queue_sale(self, key, *, history=False, **fields):
+        identity = "paid-card:" + key
+        self.state.d["inbox"].setdefault(identity, {
+            "id": identity, "kind": "paid_card", "order_id": key,
+            "history": history, **fields,
+        })
+
+    async def reconcile_sales(self):
+        # One page per pass. Persist the cursor together with all missing IDs.
+        now = time.time()
+        if now < getattr(self, "_sales_due", 0):
+            return
+        self._sales_due = now + 60
+        data = self.state.d
+        scan = data.get("sales_scan", {})
+        cursor = scan.get("cursor")
+        next_id, rows = await self.fp.sales_page(cursor)
+        if not rows and (cursor or data.get("sales_head")):
+            LOG.warning("Пустая страница продаж, сохраняю предыдущую точку сверки")
+            return
+        head = scan.get("head") or [key for key, _, _ in rows[:10]]
+        previous = data.get("sales_head")
+        legacy = previous is None
+        cutoff = scan.get("cutoff", now - 7 * 86400)
+        stop = not next_id or not rows or next_id == cursor or (legacy and not data["ledger"])
+        reached = False
+        for key, status, stamp in rows:
+            known_page = key in (previous or ())
+            if known_page or (legacy and stamp < cutoff):
+                stop = True
+            if known_page:
+                reached = True
+            entry = data["ledger"].get(key, {})
+            old = entry.get("handled_status")
+            if old == status or old == "REFUNDED" or (old == "CLOSED" and status == "PAID"):
+                continue
+            if not entry and (reached or (legacy and (stamp < cutoff or not data["ledger"]))):
+                continue
+            self.queue_sale(key, history=legacy and not entry, expected=status)
+        if not cursor:
+            recent = {key for key, _, _ in rows}
+            older = sorted(key for key, order in data["orders"].items()
+                           if key not in recent and order.get("status") == "PAID")
+            if older:
+                index = data.get("sales_rotation", 0) % len(older)
+                self.queue_sale(older[index], expected="CHECK")
+                data["sales_rotation"] = index + 1
+            for key, card in data.get("order_cards", {}).items():
+                if card.get("recovered_notice"):
+                    self.queue_sale(key, history=legacy, chat=card["event"]["chat"])
+        if stop:
+            data["sales_head"] = head
+            data.pop("sales_scan", None)
+            self._sales_due = now + 600
+        else:
+            data["sales_scan"] = {"cursor": next_id, "head": head, "cutoff": cutoff}
+            self._sales_due = now + 15
+        self.state.save()
+
     async def recover_paid_card(self, event):
         key = event["order_id"]
         data = self.state.d
-        if key in data.get("order_cards", {}) or "orders/order:" + key in data["cards"]:
+        old = data["ledger"].get(key, {}).get("handled_status")
+        if old and old in ("REFUNDED", event.get("expected", "PAID")):
             return
         try:
-            order = await self.fp.recover_order_card(
-                key, event["chat"], event.get("buyer_id")
-            )
-        except Exception as error:
-            attempts = event.get("attempts", 0) + 1
-            if attempts >= 6:
-                LOG.warning(
-                    "Карточка заказа #%s не восстановлена (%s)",
-                    key,
-                    type(error).__name__,
-                )
+            try:
+                sale = await self.fp.lookup_sale(key)
+            except Exception:
+                if not event.get("chat") or key in data.get("order_cards", {}):
+                    raise
+                sale = None
+            if sale:
+                if ((event.get("chat") and str(sale["chat"]) != str(event["chat"]))
+                    or (event.get("buyer_id") and str(sale["buyer_id"]) != str(event["buyer_id"]))):
+                    LOG.warning("Заказ #%s не совпал с чатом оплаты", key)
+                    return
+                if old == sale["status"] or (old == "CLOSED" and sale["status"] == "PAID"):
+                    return
+                sale["history"] = bool(event.get("history"))
+                data["inbox"].setdefault(sale["id"], sale)
+                self.state.save()
                 return
-            event.update(
-                attempts=attempts, due=time.time() + min(300, 30 * 2**attempts)
-            )
+            if event.get("chat") and key not in data.get("order_cards", {}) and not old:
+                order = await self.fp.recover_order_card(
+                    key, event["chat"], event.get("buyer_id")
+                )
+                if order:
+                    self.record_order_status(order)
+                    data["order_cards"][key]["recovered_notice"] = True
+                    self.state.save()
+                    await self.flush_order_cards()
+            if event.get("attempts", 0) >= 6 and not event.get("expected"):
+                LOG.warning("Заказ #%s не найден среди продаж после повторных проверок", key)
+                return
+            raise ValueError("Продажа ещё не видна в списке")
+        except Exception as error:
+            attempts = min(7, event.get("attempts", 0) + 1)
+            event.update(attempts=attempts, due=time.time() + min(3600, 30 * 2**attempts))
             self.state.save()
-            LOG.warning(
-                "Проверка оплаты заказа #%s отложена (%s)", key, type(error).__name__
-            )
+            LOG.warning("Повторная сверка #%s отложена (%s)", key, type(error).__name__)
             return False
-        if order:
-            self.record_order_status(order)
-            self.state.d["order_cards"][key]["recovered_notice"] = True
-            self.state.save()
-            await self.flush_order_cards()
 
     async def handle_event(self, e):
         if e["kind"] == "paid_card":
@@ -560,19 +631,22 @@ class ChatsMixin:
                 await self.once(action, append_history)
             self.state.d.get("completed_order_stats", {}).pop(e["order_id"], None)
             self.state.d["orders"][e["order_id"]] = {**e, "updated_at": time.time()}
-            if e["status"] == "PAID":
+            if e.get("history") and not archived:
+                self.order_log(e["order_id"], "Восстановлен из истории без автовыдачи", "history")
+            if e["status"] == "PAID" and not e.get("history"):
                 await self.automate_message(e)
             if e["status"] == "CLOSED":
                 self.state.d["ledger"][e["order_id"]].setdefault(
                     "confirmed_at", time.time()
                 )
-                if self.cfg.flag("CONFIRMATIONREPLY"):
+                if not e.get("history") and self.cfg.flag("CONFIRMATIONREPLY"):
                     await self.send_buyer(
                         e,
                         self.cfg.get("CONFIRMATIONREPLY", "text"),
                         "confirm:" + e["order_id"],
                     )
-                self.schedule("REVIEWREMINDER", e)
+                if not e.get("history"):
+                    self.schedule("REVIEWREMINDER", e)
             if e["status"] in ("CLOSED", "REFUNDED"):
                 self.state.d["jobs"].pop("CONFIRMREMINDER:" + e["order_id"], None)
             if e["status"] == "REFUNDED":
@@ -610,7 +684,7 @@ class ChatsMixin:
                     else:
                         await self.send_buyer(e, text, section + ":" + e["id"])
         for name, plugin in list(self.plugins.items()):
-            if hasattr(plugin, "event"):
+            if not e.get("history") and hasattr(plugin, "event"):
                 try:
                     await plugin.event(copy.deepcopy(e))
                 except Exception as ex:

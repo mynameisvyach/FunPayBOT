@@ -15,7 +15,7 @@ from decimal import Decimal
 from .finance import money
 from .lot_files import save_lot_once
 from .lot_tools import export_images, validate_images
-from .metadata import ROOT
+from .metadata import ROOT, human_time
 from .templates import order_template_values
 
 LOG = logging.getLogger("FunPayBOT.funpay")
@@ -111,43 +111,15 @@ class FunPayOperations:
             if order.seller_id != self.account.id:
                 raise ValueError("Не наша продажа")
             chat = self.resolve_chat(order.chat_id, order.buyer_username)
-            messages = []
-            seen = set()
-            cursor = None
-            complete = False
-            for _ in range(100):
-                page = self.account.get_chat_history(
-                    self.chat_id(chat),
-                    last_message_id=cursor,
-                    interlocutor_username=order.buyer_username,
-                )
-                if not page:
-                    complete = True
-                    break
-                fresh = [m for m in page if m.id not in seen]
-                if not fresh:
-                    break
-                for m in fresh:
-                    seen.add(m.id)
-                    messages.append(
-                        {
-                            "id": m.id,
-                            "text": m.text or "",
-                            "seller": m.author_id == self.account.id,
-                            "system": m.author_id == 0,
-                            "employee": m.is_employee,
-                        }
-                    )
-                oldest = min(m.id for m in fresh)
-                if cursor == oldest:
-                    break
-                cursor = oldest
-            messages.sort(key=lambda m: m["id"])
+            # A change invalidates the operator decision. No text classification.
+            page = self.account.get_chat_history(
+                self.chat_id(chat), interlocutor_username=order.buyer_username
+            )
+            messages = sorted((m.id, m.text or "") for m in page)
             return {
                 "order_id": key,
                 "status": order.status.name,
                 "chat": str(chat),
-                "complete": complete,
                 "messages": messages,
             }
 
@@ -302,48 +274,35 @@ class FunPayOperations:
             cfg, {"preview": "", "amount_ext": str(receive)}
         )
 
-    async def sales_periods(self):
+    async def sales_periods(self, more=False, refresh=False):
         cached = getattr(self, "sales_period_cache", None)
-        if cached and time.time() - cached["at"] < 600:
+        if refresh or not cached or time.time() - cached["at"] >= 600:
+            cached = {"at": time.time(), "cursor": None, "rows": {}, "complete": False}
+        elif not more or cached["complete"]:
             return cached
+        # Release the API lock between pages so chat polling can proceed.
+        for _ in range(5):
+            cursor = cached["cursor"]
+            page = await self.invoke(self.account.get_sales, start_from=cursor)
+            for order in page[1]:
+                cached["rows"][order.id] = {
+                    "at": order.date.timestamp(),
+                    "status": order.status.name,
+                    "currency": order.currency.name,
+                    "price": str(order.price),
+                }
+            cached["cursor"] = page[0]
+            self.sales_period_cache = cached
+            if not page[0]:
+                cached["complete"] = True
+                break
+            if not page[1] or cursor == page[0]:
+                break
+            if not more and page[1][-1].date.timestamp() < cached["at"] - 30 * 86400:
+                break
+        return cached
 
-        def read():
-            cursor = None
-            seen = set()
-            rows = []
-            complete = False
-            cutoff = time.time() - 30 * 86400
-            for _ in range(100):
-                page = self.account.get_sales(start_from=cursor)
-                stop = False
-                for order in page[1]:
-                    if order.id in seen:
-                        continue
-                    seen.add(order.id)
-                    stamp = order.date.timestamp()
-                    if stamp < cutoff:
-                        stop = True
-                        continue
-                    rows.append(
-                        {
-                            "id": order.id,
-                            "at": stamp,
-                            "status": order.status.name,
-                            "currency": order.currency.name,
-                            "price": str(order.price),
-                        }
-                    )
-                cursor = page[0]
-                if stop or not cursor:
-                    complete = True
-                    break
-            result = {"at": time.time(), "rows": rows, "complete": complete}
-            self.sales_period_cache = result
-            return result
-
-        return await self.invoke(read)
-
-    async def profile(self):
+    async def profile(self, more=False, refresh=False):
         p = await self.invoke(self.account.get_user, self.account.id)
         text = f"👤 {p.username}\nID: {p.id}\nЛоты: {len(p.get_lots())}\nБлокировка: {'да' if p.banned else 'нет'}\nАктивные продажи: {self.account.active_sales}\nhttps://funpay.com/users/{p.id}/"
         try:
@@ -353,29 +312,27 @@ class FunPayOperations:
             LOG.exception("Баланс расширенного профиля не обновлён")
             text += "\nБаланс временно не обновлён."
         try:
-            sales = await self.sales_periods()
-            now = time.time()
-            text += "\n\nЗаказы по дате создания (не расчёт прибыли):"
-            for days in (1, 7, 30):
-                selection = [
-                    row for row in sales["rows"] if now - row["at"] <= days * 86400
-                ]
+            sales = await self.sales_periods(more, refresh)
+            text += "\n\nПродажи по дате заказа · " + human_time(self.cfg, sales["at"])
+            labels = {"CLOSED": "Подтверждено", "PAID": "В работе",
+                      "REFUNDED": "Возвраты", "PARTIALLY_REFUNDED": "Частичные возвраты"}
+            for days in (1, 7, 30, None):
                 groups = {}
-                for row in selection:
-                    group = groups.setdefault(
-                        (row["status"], row["currency"]), [0, Decimal("0")]
-                    )
+                for row in sales["rows"].values():
+                    if days and sales["at"] - row["at"] > days * 86400:
+                        continue
+                    group = groups.setdefault((row["status"], row["currency"]), [0, Decimal("0")])
                     group[0] += 1
                     group[1] += money(row["price"])
-                text += f"\n{days} дн.: " + (
-                    "; ".join(
-                        f"{status}/{currency}: {values[0]} на {values[1]:.2f}"
-                        for (status, currency), values in sorted(groups.items())
-                    )
-                    or "нет заказов"
+                period = f"{days} дн." if days else (
+                    "За всё время" if sales["complete"] else "По загруженной истории"
                 )
+                text += f"\n\n{period}\n" + ("\n".join(
+                    f"{labels.get(status, status)} · {count} на {amount:.2f} {currency}"
+                    for (status, currency), (count, amount) in sorted(groups.items())
+                ) or "Нет заказов")
             if not sales["complete"]:
-                text += "\n⚠ Скан ограничен 100 страницами, суммы могут быть неполными."
+                text += "\n⚠ История загружена частично. Можно загрузить ещё 5 страниц."
         except Exception:
             LOG.exception("Продажи расширенного профиля не обновлены")
             text += "\nСтатистика продаж временно недоступна."
@@ -869,44 +826,74 @@ class FunPayClient(FunPayOperations):
             # Runner also observes purchases. Never automate those as sales.
             if o.buyer_id == self.account.id:
                 return result
-            details = self.account.get_order(o.id)
-            event_id = f"o:{o.id}:{o.status.name}"
-            if name == "OrderStatusChangedEvent":
-                event_id += ":" + str(time.time_ns())
-            result.append(
-                {
-                    **order_template_values(details, o),
-                    "kind": "order",
-                    "id": event_id,
-                    "chat": self.resolve_chat(o.chat_id, o.buyer_username),
-                    "username": o.buyer_username,
-                    "buyer_id": o.buyer_id,
-                    "order_id": o.id,
-                    "status": o.status.name,
-                    "description": o.description,
-                    "category": str(o.subcategory.id) if o.subcategory else "",
-                    "price": str(o.price),
-                    "currency": o.currency.name,
-                    "amount": o.amount,
-                    "player": getattr(details, "player", None),
-                    "buyer_params": {
-                        key: getattr(value, "value", "")
-                        for key, value in getattr(details, "fields", {}).items()
-                        if any(
-                            token in key.casefold()
-                            for token in (
-                                "buyer",
-                                "player",
-                                "recipient",
-                                "username",
-                                "account",
-                                "uid",
-                            )
-                        )
-                    },
-                }
-            )
+            result.append(self.sale_event(o, changed=name == "OrderStatusChangedEvent"))
         return result
+
+    def sale_event(self, o, changed=False):
+        details = self.account.get_order(o.id)
+        if (
+            str(details.id) != str(o.id)
+            or details.seller_id != self.account.id
+            or details.buyer_id == self.account.id
+            or str(details.buyer_id) != str(o.buyer_id)
+            or details.status.name not in {"PAID", "CLOSED", "REFUNDED", "PARTIALLY_REFUNDED"}
+            or (details.status.name == "PAID" and o.status.name != "PAID")
+        ):
+            raise ValueError("Данные продажи расходятся с карточкой FunPay")
+        category = o.subcategory or details.subcategory
+        event_id = f"o:{o.id}:{details.status.name}"
+        if changed:
+            event_id += ":" + str(time.time_ns())
+        return {
+            **order_template_values(details, o),
+            "kind": "order",
+            "id": event_id,
+            "chat": self.resolve_chat(o.chat_id, o.buyer_username),
+            "username": o.buyer_username,
+            "buyer_id": o.buyer_id,
+            "order_id": o.id,
+            "status": details.status.name,
+            "description": o.description,
+            "category": str(category.id) if category else "",
+            "price": str(o.price),
+            "currency": o.currency.name,
+            "amount": o.amount,
+            "player": getattr(details, "player", None),
+            "buyer_params": {
+                key: getattr(value, "value", "")
+                for key, value in getattr(details, "fields", {}).items()
+                if any(
+                    token in key.casefold()
+                    for token in (
+                        "buyer",
+                        "player",
+                        "recipient",
+                        "username",
+                        "account",
+                        "uid",
+                    )
+                )
+            },
+        }
+
+    async def lookup_sale(self, key):
+        def read():
+            for sale in self.account.get_sales(id=key)[1]:
+                if sale.id == key:
+                    return self.sale_event(sale)
+            return None
+
+        return await self.invoke(read)
+
+    async def sales_page(self, cursor):
+        def read():
+            next_id, orders = self.account.get_sales(start_from=cursor)[:2]
+            return next_id, [
+                (o.id, o.status.name, o.date.timestamp()) for o in orders
+                if o.buyer_id != self.account.id and o.status.name != "UNPAID"
+            ]
+
+        return await self.invoke(read)
 
     def read_events(self):
         if time.monotonic() - self.session_refreshed >= 3600:

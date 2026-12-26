@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -14,7 +15,6 @@ from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from .automation import TicketClassifier
 from .commerce import CommercePlugin
 from .finance import money
 from .framework import configured_plugin_names, load_plugin_module, plugin_capability
@@ -29,8 +29,43 @@ class BackupArchive:
     @staticmethod
     def allowed(name):
         return name in ("config.json", "data/state.json") or bool(
-            re.fullmatch(r"plugins/[a-z][a-z0-9_]{0,23}/config\.json", name)
+            re.fullmatch(
+                r"(?:data/)?plugins/[a-z][a-z0-9_]{0,23}/(?:[\w-]+/){0,4}[\w -][\w .-]*\.(?:json|md)",
+                name,
+            )
         )
+
+    @staticmethod
+    def validate_content(name, content):
+        if name.endswith(".md"):
+            content.decode("utf-8")
+            return
+        value = json.loads(content.decode("utf-8"))
+        if name.endswith("/config.json") or name == "config.json":
+            if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
+                raise ValueError("Повреждён файл настроек: " + name)
+        elif name in ("manifest.json", "data/state.json") and not isinstance(value, dict):
+            raise ValueError("Ожидается JSON-объект: " + name)
+
+    @classmethod
+    def paths(cls, root):
+        for folder in (root / "plugins", root / "data" / "plugins"):
+            if folder.resolve() != folder.absolute():
+                continue
+            for path in folder.rglob("*"):
+                name = path.relative_to(root).as_posix()
+                if cls.allowed(name) and path.is_file() and path.resolve() == path.absolute():
+                    yield name, path
+
+    @classmethod
+    def targets(cls, root, files, config_path=None):
+        targets = {}
+        for name in files:
+            path = Path(config_path) if name == "config.json" and config_path else root / name
+            if path.resolve() != path.absolute() or (path.exists() and not path.is_file()):
+                raise ValueError("Недопустимый путь восстановления")
+            targets[name] = path
+        return targets
 
     @classmethod
     def build(cls, root, state, config_path=None):
@@ -40,10 +75,12 @@ class BackupArchive:
                 state, ensure_ascii=False, separators=(",", ":")
             ).encode(),
         }
-        for path in sorted((root / "plugins").glob("*/*.json")):
-            relative = path.relative_to(root).as_posix()
-            if cls.allowed(relative):
-                files[relative] = path.read_bytes()
+        total = sum(map(len, files.values()))
+        for relative, path in cls.paths(root):
+            total += path.stat().st_size
+            if total > cls.limit or len(files) >= 499:
+                raise ValueError("Превышен размер или число файлов архива")
+            files[relative] = path.read_bytes()
         manifest = {
             "format": "unified-backup-v2",
             "created_at": time.time(),
@@ -52,8 +89,7 @@ class BackupArchive:
             },
         }
         for name, content in files.items():
-            if name != "data/state.json" and not isinstance(json.loads(content), dict):
-                raise ValueError("Ожидается JSON-объект: " + name)
+            cls.validate_content(name, content)
         metadata = json.dumps(manifest).encode()
         if (
             len(files) + 1 > 500
@@ -67,8 +103,8 @@ class BackupArchive:
             archive.writestr("manifest.json", metadata)
             for name, content in files.items():
                 archive.writestr(name, content)
-        if body.tell() > cls.limit:
-            raise ValueError("ZIP превышает лимит 40 МБ")
+        if body.tell() > 20 * 1024 * 1024:
+            raise ValueError("ZIP превышает лимит загрузки 20 МБ")
         return body.getvalue()
 
     @classmethod
@@ -101,8 +137,7 @@ class BackupArchive:
                 if total > cls.limit:
                     raise ValueError("Распакованные данные превышают 40 МБ")
                 content = archive.read(item)
-                if not isinstance(json.loads(content), dict):
-                    raise ValueError("Ожидаются JSON-объекты")
+                cls.validate_content(name, content)
                 files[name] = content
         manifest = json.loads(files.pop("manifest.json", b"{}"))
         if manifest.get("format") != "unified-backup-v2" or not {
@@ -111,7 +146,7 @@ class BackupArchive:
         } <= set(files):
             raise ValueError("Нужен полный архив резервной копии FunPayBOT")
         hashes = manifest.get("sha256", {})
-        if set(hashes) != set(files) or any(
+        if not isinstance(hashes, dict) or set(hashes) != set(files) or any(
             hashlib.sha256(body).hexdigest() != hashes[name]
             for name, body in files.items()
         ):
@@ -124,6 +159,9 @@ class BackupArchive:
             "binding", {}
         ).get("group") != current.get("binding", {}).get("group"):
             raise ValueError("Архив принадлежит другому боту, аккаунту или группе")
+        for section in ("ledger", "orders", "actions", "withdrawals", "plugin_state", "inbox", "topics", "cards"):
+            if not isinstance(restored.get(section, {}), dict):
+                raise ValueError("Неверная структура состояния")
         for key, entry in current.get("ledger", {}).items():
             previous = restored.get("ledger", {}).get(key)
             if not isinstance(previous, dict) or any(
@@ -133,6 +171,8 @@ class BackupArchive:
                     "credit",
                     "currency",
                     "withdrawn",
+                    "handled_status",
+                    "delivery_accounted",
                     "cost",
                     "actual_fee",
                 )
@@ -227,10 +267,16 @@ class ManagementFeatures:
             )
 
     async def backup_menu(self):
+        names = sorted(name for name, _ in BackupArchive.paths(self.cfg.path.parent))
+        listing = "\n".join(names) or "Нет дополнительных файлов."
         await self.card(
             "main",
             "menu",
-            "📦 Резервная копия\nZIP включает настройки, доступы, статистику и защиту платежей. Создаётся только по кнопке выгрузки. Для загрузки отправьте ZIP после нажатия кнопки.",
+            "💾 Резервные копии\nconfig.json и data/state.json "
+            "(доступы, заказы, финансы и защита операций).\n"
+            f"Данные расширений — JSON и Markdown ({len(names)}):\n{listing[:1900]}"
+            "\nКод, базы SQLite, журналы и окружение не входят.\n"
+            "⚠ ZIP с ключами будет виден участникам группы. Храните его в закрытом месте.",
             [
                 [
                     ("⬆️ Выгрузить ZIP", "service:backup_export"),
@@ -270,6 +316,7 @@ class ManagementFeatures:
                 return True
             if choice not in ("clear", "ambiguous", "skip"):
                 return True
+            self.state.d["ticket_check_due"] = time.time() + 30
             row.update(resolved=choice, reviewed_by=user, reviewed_at=time.time())
             self.state.save()
             await self.say(
@@ -303,7 +350,7 @@ class ManagementFeatures:
             await self.card(
                 "main",
                 "menu",
-                "Пришлите ZIP резервной копии FunPayBOT, до 40 МБ. Сначала проверю архив и покажу состав.",
+                "Пришлите ZIP резервной копии FunPayBOT, до 20 МБ. Сначала проверю архив и покажу состав.",
                 [[("Отмена", "service:backup_menu")]],
             )
         elif action == "backup_menu":
@@ -354,7 +401,7 @@ class ManagementFeatures:
                 if message.get("document"):
                     doc = message["document"]
                     if doc.get("file_size", 0) > 40_000_000:
-                        await self.say("main", "Максимум 40 МБ.")
+                        await self.say("main", "Максимум 20 МБ.")
                         return True
                     if not hasattr(self.tg, "bot"):
                         return True
@@ -516,14 +563,15 @@ class ManagementFeatures:
             document = message.get("document", {})
             if not document:
                 return True
-            if document.get("file_size", 0) > BackupArchive.limit:
-                await self.say("main", "Максимум 40 МБ.")
+            if document.get("file_size", 0) > 20 * 1024 * 1024:
+                await self.say("main", "Максимум 20 МБ.")
                 return True
             if not hasattr(self.tg, "bot"):
                 return True
-            downloaded = await self.tg.bot.download(document["file_id"])
             try:
-                files = BackupArchive.read(downloaded.read())
+                downloaded = await self.tg.bot.download(document["file_id"])
+                files = await asyncio.to_thread(BackupArchive.read, downloaded.read())
+                BackupArchive.targets(self.cfg.path.parent, files, self.cfg.path)
                 restored = json.loads(files["data/state.json"])
                 BackupArchive.validate_state(self.state.d, restored)
                 cfg = json.loads(files["config.json"])
@@ -533,7 +581,7 @@ class ManagementFeatures:
                     or int(tg.get("owner_id", 0)) != self.cfg.owner_id
                 ):
                     raise ValueError("Другая группа или владелец")
-            except (ValueError, KeyError, zipfile.BadZipFile, RuntimeError):
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, zipfile.BadZipFile, RuntimeError):
                 await self.say(
                     "main",
                     "Архив не принят: формат, привязки или защита операций не прошли проверку.",
@@ -559,10 +607,11 @@ class ManagementFeatures:
     async def backup(self):
         try:
             async with self.lock:
-                body = BackupArchive.build(
-                    self.cfg.path.parent, self.state.d, self.cfg.path
+                snapshot = json.loads(json.dumps(self.state.d, ensure_ascii=False))
+                body = await asyncio.to_thread(
+                    BackupArchive.build, self.cfg.path.parent, snapshot, self.cfg.path
                 )
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             await self.say("main", f"Резервная копия не создана. {error}")
             return
         await self.tg.call(
@@ -1025,7 +1074,15 @@ class ManagementFeatures:
         clear = []
         ambiguous = []
         reviews = self.state.d.setdefault("ticket_reviews", {})
-        for key in await self.fp.old_paid_orders():
+        prompts = 0
+        for key in dict.fromkeys(await self.fp.old_paid_orders()):
+            previous = reviews.get(key, {})
+            if previous.get("submitted") or previous.get("resolved") == "skip":
+                continue
+            if prompts >= 3 and not previous.get("resolved"):
+                continue
+            if previous.get("message_id") and not previous.get("resolved"):
+                continue
             try:
                 context = await self.fp.ticket_context(key)
                 if context.get("status") != "PAID":
@@ -1035,24 +1092,20 @@ class ManagementFeatures:
                 )
                 fingerprint = hashlib.sha256(
                     json.dumps(
-                        [context, fulfilled], sort_keys=True, ensure_ascii=False
+                        ["review-v2", context, fulfilled], sort_keys=True, ensure_ascii=False
                     ).encode()
                 ).hexdigest()
                 review = reviews.get(key, {})
                 if review.get("fingerprint") != fingerprint:
                     review = {}
-                reasons = TicketClassifier.reasons(context.get("messages", []))
-                if not context.get("complete", False):
-                    reasons.append({"match": "Не удалось получить полную историю"})
-                if not fulfilled:
-                    reasons.append({"match": "В боте нет отметки о выполнении заказа"})
-                if reasons and not review.get("resolved"):
+                if not review.get("resolved"):
                     if not review:
                         notice = (
-                            "⚠️ Проверьте проблемный заказ #"
-                            + key
-                            + "\n"
-                            + "\n".join(str(row["match"]) for row in reasons[:8])
+                            f"🎫 Заказ #{key} · оплачен больше суток назад\n"
+                            + ("Выполнение отмечено." if fulfilled else "Нет отметки о выполнении.")
+                            + (" Загружены последние сообщения." if context["messages"] else " Сообщений не получено.")
+                            + "\nПроверьте переписку на FunPay. Список 1 подходит только "
+                            "если товар выдан и покупатель явно забыл подтвердить заказ."
                         )
                         sent = await self.tg.call(
                             "send_message",
@@ -1063,7 +1116,7 @@ class ManagementFeatures:
                                 "inline_keyboard": [
                                     [
                                         {
-                                            "text": "Выдачу проверил → список 1",
+                                            "text": "Проверил, забыли подтвердить → 1",
                                             "callback_data": f"ticketreview:{key}:clear",
                                         }
                                     ],
@@ -1081,6 +1134,10 @@ class ManagementFeatures:
                                     ],
                                     [
                                         {
+                                            "text": "Чат",
+                                            "url": "https://funpay.com/chat/?node=" + context["chat"],
+                                        },
+                                        {
                                             "text": "Открыть заказ",
                                             "url": "https://funpay.com/orders/"
                                             + key
@@ -1090,16 +1147,17 @@ class ManagementFeatures:
                                 ]
                             },
                         )
+                        prompts += 1
                         reviews[key] = {
                             "fingerprint": fingerprint,
-                            "reasons": reasons,
+                            "fulfilled": fulfilled,
                             "message_id": sent["message_id"],
                             "at": now,
                         }
                         self.state.save()
                     continue
-                decision = review.get("resolved", "clear")
-                if decision == "skip":
+                decision = review["resolved"]
+                if decision not in ("clear", "ambiguous"):
                     continue
                 (ambiguous if decision == "ambiguous" else clear).append(key)
             except Exception:
@@ -1127,6 +1185,8 @@ class ManagementFeatures:
         if "1)" not in text or "2)" not in text:
             text = f"1) {first}\n\n2) {second}\n\n" + text
         # One persisted global rolling cooldown, including ambiguous network outcomes.
+        for key in orders:
+            reviews[key]["submitted"] = now
         self.state.d["ticket_last_attempt"] = now
         self.state.d["ticket_attempt"] = {
             "at": now,
@@ -1216,16 +1276,8 @@ def apply_pending_restore(root, config_path=None):
     if not pending.exists():
         return False
     files = BackupArchive.read(pending.read_bytes())
-    # Validate the config shape before changing any working file.
-    config = json.loads(files["config.json"])
-    if not all(isinstance(value, dict) for value in config.values()):
-        raise ValueError("Неверная структура настроек в восстановлении")
+    targets = BackupArchive.targets(root, files, config_path)
     for name, content in files.items():
-        target = (
-            Path(config_path).with_suffix(".json")
-            if name == "config.json" and config_path
-            else root / name
-        )
-        atomic_write(target, content.decode("utf-8"))
+        atomic_write(targets[name], content.decode("utf-8"))
     pending.unlink()
     return True
