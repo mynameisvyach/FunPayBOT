@@ -13,11 +13,55 @@ import urllib.request
 
 from setup_github import REVISION, download
 from update_bot import MARKER, digest, target, update, update_lock
-from .metadata import LOG, ROOT
+from .metadata import API_TAG, LOG, ROOT
 from .framework import plugin_capability
 from .storage import atomic_write
 
 REF = "https://api.github.com/repos/mynameisvyach/FunPayBOT/git/ref/heads/main"
+CARDINAL_TREE = "https://api.github.com/repos/sidor0912/FunPayCardinal/git/trees/main"
+API_HISTORY = "https://github.com/sidor0912/FunPayCardinal/commits/main/FunPayAPI"
+
+
+def latest_api_tree():
+    # A Git tree identifies only the contents of the corresponding directory.
+    request = urllib.request.Request(
+        CARDINAL_TREE, headers={"User-Agent": "FunPayBOT-updater"}
+    )
+    with urllib.request.urlopen(request, timeout=8) as response:
+        payload = json.loads(response.read(262144))
+    if payload.get("truncated"):
+        raise ValueError("GitHub вернул неполное дерево Cardinal")
+    for item in payload["tree"]:
+        if item.get("path") == "FunPayAPI" and item.get("type") == "tree":
+            sha = item.get("sha")
+            if isinstance(sha, str) and re.fullmatch("[a-f0-9]{40}", sha):
+                return sha
+    raise ValueError("Не найдена ревизия каталога FunPayAPI")
+
+
+async def check_api_once(app):
+    try:
+        if not app.cfg.c.getboolean("General", "check_updates", fallback=True):
+            return
+        installed = json.loads((ROOT / "vendor/api-lock.json").read_text(encoding="utf-8"))["tree"]
+        latest_tree = await asyncio.to_thread(latest_api_tree)
+        key = "funpay_api_notified_tree"
+        if latest_tree == installed:
+            if app.state.d.pop(key, None) is not None:
+                app.state.save()
+            return
+        if app.restart_requested or app.state.d.get(key) == latest_tree:
+            return
+        await app.say(
+            "main",
+            f"⬆️ В Cardinal изменилась FunPayAPI. Установлена версия {API_TAG}.\n"
+            "Попросите агента проверить совместимость и обновить API в FunPay BOT.",
+            reply_markup={"inline_keyboard": [[{"text": "Изменения FunPayAPI", "url": API_HISTORY}]]},
+        )
+        app.state.d[key] = latest_tree
+        app.state.save()
+    except Exception as error:
+        LOG.warning("Проверка обновлений FunPayAPI недоступна (%s)", type(error).__name__)
 
 
 def latest():

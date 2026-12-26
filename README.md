@@ -6,7 +6,7 @@
 
 ![FunPay BOT](assets/banner.png)
 
-![Версия](https://img.shields.io/badge/version-v1.63-2563eb)
+![Версия](https://img.shields.io/badge/version-v1.64-2563eb)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)
 ![Telegram](https://img.shields.io/badge/Telegram-aiogram-26a5e4?logo=telegram&logoColor=white)
 ![Платформы](https://img.shields.io/badge/Windows%20%7C%20Linux-334155)
@@ -105,5 +105,5 @@ py -3 "$HOME\FunPayBOT\uninstall.py"
 
 - Python **3.11+**; рекомендуемая версия для новой установки — **3.12**.
 - Windows или Linux; доступ к Telegram, FunPay и индексу пакетов для первой установки. Для курсов используется CoinGecko.
-- FunPayAPI: закреплённая копия **v0.1.17.15**, commit `c09dd13be25072bb3d5cdbba33d1e0d70e477710` из FunPayCardinal.
+- FunPayAPI: закреплённая копия **v0.1.18.2**, commit `a0bbcc150188f6ea1d84df723ab631f459cedd84` из FunPayCardinal.
 - Точные версии пакетов находятся в [requirements.txt](requirements.txt) и [в конце подробного руководства](docs/GUIDE.md#зависимости). Дополнительные пакеты расширений объявляются самими расширениями.

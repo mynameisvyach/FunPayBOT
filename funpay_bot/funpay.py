@@ -304,7 +304,7 @@ class FunPayOperations:
 
     async def profile(self, more=False, refresh=False):
         p = await self.invoke(self.account.get_user, self.account.id)
-        text = f"👤 {p.username}\nID: {p.id}\nЛоты: {len(p.get_lots())}\nБлокировка: {'да' if p.banned else 'нет'}\nАктивные продажи: {self.account.active_sales}\nhttps://funpay.com/users/{p.id}/"
+        text = f"👤 {p.username}\nID: {p.id}\nЛоты: {len(p.get_lots())}\nБлокировка: {'да' if p.banned else 'нет'}\nhttps://funpay.com/users/{p.id}/"
         try:
             balance = await self.balance(self.cfg)
             text += f"\n\nБаланс / доступно: RUB {balance['total']} / {balance['available']}; USD {balance.get('usd', '—')} / {balance.get('available_usd', '—')}; EUR {balance.get('eur', '—')} / {balance.get('available_eur', '—')}"
@@ -313,6 +313,9 @@ class FunPayOperations:
             text += "\nБаланс временно не обновлён."
         try:
             sales = await self.sales_periods(more, refresh)
+            active = sum(row["status"] == "PAID" for row in sales["rows"].values())
+            scope = "" if sales["complete"] else " (по загруженной истории)"
+            text += f"\nАктивные продажи{scope}: {active}"
             text += "\n\nПродажи по дате заказа · " + human_time(self.cfg, sales["at"])
             labels = {"CLOSED": "Подтверждено", "PAID": "В работе",
                       "REFUNDED": "Возвраты", "PARTIALLY_REFUNDED": "Частичные возвраты"}
@@ -738,50 +741,22 @@ class FunPayClient(FunPayOperations):
                     payload["onlines"] = "disable"
                 return self.account.runner_request(payload)
 
-            pending_orders_counter = None
-            sales_retry_at = 0.0
-
-            def parse_updates(self, updates_objects):
-                # The vendor runner acknowledges the sales counter before loading
-                # sales. Keep it locally if that load failed or its list was rejected.
-                chat_updates = []
-                orders_counter = self.pending_orders_counter
-                for item in updates_objects:
-                    if item.get("type") == "orders_counters":
-                        orders_counter = item
-                    else:
-                        chat_updates.append(item)
-                if orders_counter is None or not self.make_order_requests:
-                    return super().parse_updates(updates_objects)
-
-                if time.monotonic() < self.sales_retry_at:
-                    self.pending_orders_counter = orders_counter
-                    return super().parse_updates(chat_updates)
-
-                previous_sales = self.saved_orders
-                self.pending_orders_counter = orders_counter
-                events = super().parse_updates([orders_counter, *chat_updates])
-                if self.saved_orders is previous_sales:
-                    self.sales_retry_at = time.monotonic() + 30
-                    LOG.warning("Повторная проверка списка продаж через 30 с")
-                else:
-                    if self.sales_retry_at:
-                        LOG.info("Опрос списка продаж восстановлен")
-                    self.pending_orders_counter = None
-                    self.sales_retry_at = 0.0
-                return events
-
-            def generate_new_message_events(self, chats_data, chats=None):
-                # Unknown chats may contain old history outside the initial list.
-                # Only mirror their latest message on first discovery.
+            def generate_new_message_events(self, chats_data, chats=None, tags=None):
                 for cid in chats_data:
-                    if cid not in self.last_messages_ids:
-                        latest = self.runner_last_messages.get(cid, [0])[0]
+                    key = self.chat_key(cid)
+                    if key not in self.last_messages_ids:
+                        latest = self.runner_last_messages.get(key, [0])[0]
                         if latest:
-                            self.last_messages_ids[cid] = max(0, latest - 1)
-                return super().generate_new_message_events(chats_data, chats)
+                            self.last_messages_ids[key] = max(0, latest - 1)
+                return super().generate_new_message_events(chats_data, chats, tags)
 
-        return DirectRunner(self.account)
+        runner = DirectRunner(self.account)
+        data = self.cfg.path.parent / "data"
+        runner.enable_events_feed(
+            cursor_path=str(data / "funpay_cursors.json"),
+            ledger_path=str(data / f"funpay_orders_{int(self.account.id)}.json"),
+        )
+        return runner
 
     def normalize_event(self, event):
         result = []
@@ -856,7 +831,8 @@ class FunPayClient(FunPayOperations):
         return result
 
     def sale_event(self, o, changed=False):
-        details = self.account.get_order(o.id)
+        # Feed events already contain a full order. Sales reconciliation uses shortcuts.
+        details = o if getattr(o, "is_event_order", False) else self.account.get_order(o.id)
         if (
             str(details.id) != str(o.id)
             or details.seller_id != self.account.id
@@ -922,9 +898,14 @@ class FunPayClient(FunPayOperations):
         return await self.invoke(read)
 
     def read_events(self):
+        if getattr(self, "_retry_session_at", 0) > time.monotonic():
+            return []
         if time.monotonic() - self.session_refreshed >= 3600:
             LOG.info("Периодическое обновление сессии FunPay")
             self.account.get()
+            if getattr(self, "_retry_session_at", 0):
+                self.runner.resume()
+                self._retry_session_at = 0
             self.session_refreshed = time.monotonic()
             LOG.info("Сессия FunPay обновлена")
         raw = self.runner.get_updates()
@@ -938,15 +919,30 @@ class FunPayClient(FunPayOperations):
         # Preserve API batch initialization; normalize each returned event independently.
         try:
             events = self.runner.parse_updates(objects)
+            if any(
+                obj.get("type") in ("chat_bookmarks", "events") and obj.get("data") is False
+                for obj in objects
+            ):
+                # Runner resets the unavailable tag. Retry outside the API lock.
+                self.session_refreshed = -3600
+                self._retry_session_at = time.monotonic() + 30
+            else:
+                # Direct polling does not enter Runner.listen(). Drain pending pages
+                # even on polls with no new tag. EventsFeed enforces its own backoff.
+                events.extend(self.runner.events_feed.read())
         except Exception:
             LOG.exception("Ошибка парсера Runner: типы объектов=%s", types)
             raise
         for event in events:
             name = type(event).__name__
+            if name in ("OrderFeedEvent", "FeedSyncEvent", "InitialOrderEvent"):
+                # Only NewOrderEvent / OrderStatusChangedEvent drive sale handling.
+                continue
             if name == "LastChatMessageChangedEvent":
                 chat = event.chat
-                if chat.node_msg_id > self.runner.last_messages_ids.get(chat.id, 0):
-                    self.pending_chats[chat.id] = (chat.name, time.monotonic() + 15)
+                chat_key = chat.node_name or chat.id
+                if chat.node_msg_id > self.runner.last_messages_ids.get(chat_key, 0):
+                    self.pending_chats[chat_key] = (chat.name, time.monotonic() + 15)
             order = getattr(event, "order", None)
             key = (
                 ("order:" + str(order.id))
@@ -1030,7 +1026,9 @@ class FunPayClient(FunPayOperations):
     def resolve_chat(self, chat, username):
         if str(chat).isdigit():
             return str(chat)
-        saved = self.account.get_chat_by_name(username, make_request=True)
+        saved = self.account.get_chat_by_node_name(str(chat))
+        if not saved and username:
+            saved = self.account.get_chat_by_name(username, make_request=True)
         if saved:
             return str(saved.id)
         messages = self.account.get_chat_history(chat, interlocutor_username=username)

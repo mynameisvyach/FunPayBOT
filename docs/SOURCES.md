@@ -2,7 +2,7 @@
 
 [← FunPay BOT](../README.md) · [Руководство](GUIDE.md)
 
-FunPay BOT v1.60 использует локальную копию FunPayAPI из [FunPayCardinal](https://github.com/sidor0912/FunPayCardinal/tree/c09dd13be25072bb3d5cdbba33d1e0d70e477710/FunPayAPI): тег `v0.1.17.15`, commit `c09dd13be25072bb3d5cdbba33d1e0d70e477710`.
+FunPay BOT v1.64 использует локальную копию FunPayAPI из [FunPayCardinal](https://github.com/sidor0912/FunPayCardinal/tree/a0bbcc150188f6ea1d84df723ab631f459cedd84/FunPayAPI): тег `v0.1.18.2`, commit `a0bbcc150188f6ea1d84df723ab631f459cedd84`.
 
 Исходники `vendor/FunPayAPI` не изменяются при обновлении оболочки. `vendor/revision.txt` содержит commit, а `vendor/api-lock.json` — SHA256 Python-файлов. При запуске проверяется именно эта локальная копия; изменяемая ветка репозитория не скачивается.
 

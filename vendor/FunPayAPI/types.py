@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import copy
 import re
 from typing import Literal, overload, Optional
 
@@ -47,12 +48,23 @@ class ChatShortcut(BaseOrderInfo):
 
     :param determine_msg_type: определять ли тип последнего сообщения?
     :type determine_msg_type: :obj:`bool`, опционально
+
+    :param node_name: буквенный ID чата (data-name, например users-123-456), если FunPay его отдал.
+    :type node_name: :obj:`str` or :obj:`None`, опционально
+
+    :param interlocutor_id: ID собеседника (из node_name, без ID текущего аккаунта) или None, если определить не удалось.
+    :type interlocutor_id: :obj:`int` or :obj:`None`, опционально
     """
 
     def __init__(self, id_: int, name: str, last_message_text: str, node_msg_id: int, user_msg_id: int,
-                 unread: bool, html: str, determine_msg_type: bool = True):
+                 unread: bool, html: str, determine_msg_type: bool = True, node_name: str | None = None,
+                 interlocutor_id: int | None = None):
         self.id: int = id_
         """ID чата."""
+        self.node_name: str | None = node_name or None
+        """Буквенный ID чата (data-name, например users-123-456)."""
+        self.interlocutor_id: int | None = interlocutor_id
+        """ID собеседника или None, если определить не удалось."""
         self.name: str | None = name if name else None
         """Название чата (никнейм собеседника)."""
         self.last_message_text: str = last_message_text
@@ -122,6 +134,57 @@ class ChatShortcut(BaseOrderInfo):
 
     def __str__(self):
         return self.last_message_text
+
+
+class FeedEvent:
+    """
+    Событие из ленты событий аккаунта (`GET /api/events/get`).
+
+    :param cursor: курсор события.
+    :type cursor: :obj:`str`
+
+    :param type_: тип события (например, `order.paid`). Могут появляться новые типы.
+    :type type_: :obj:`str`
+
+    :param created_at: время события (UTC).
+    :type created_at: :class:`datetime.datetime`
+
+    :param order_id: ID заказа (для событий `order.*`).
+    :type order_id: :obj:`str` or :obj:`None`
+
+    :param role: роль аккаунта в заказе: `seller` или `buyer` (для событий `order.*`).
+    :type role: :obj:`str` or :obj:`None`
+    """
+    def __init__(self, cursor: str, type_: str, created_at: datetime.datetime,
+                 order_id: str | None = None, role: str | None = None):
+        self.cursor: str = cursor
+        self.type: str = type_
+        self.created_at: datetime.datetime = created_at
+        self.order_id: str | None = order_id
+        self.role: str | None = role
+
+
+class EventsPage:
+    """
+    Страница ленты событий аккаунта.
+
+    :param events: события в порядке добавления в ленту.
+    :type events: :obj:`list` of :class:`FunPayAPI.types.FeedEvent`
+
+    :param next_cursor: курсор для следующего запроса.
+    :type next_cursor: :obj:`str`
+
+    :param has_more: есть ли в ленте еще события после next_cursor?
+    :type has_more: :obj:`bool`
+
+    :param cursor_expired: верно ли, что с переданного курсора ленту прочитать уже нельзя?
+    :type cursor_expired: :obj:`bool`
+    """
+    def __init__(self, events: list[FeedEvent], next_cursor: str, has_more: bool, cursor_expired: bool):
+        self.events: list[FeedEvent] = events
+        self.next_cursor: str = next_cursor
+        self.has_more: bool = has_more
+        self.cursor_expired: bool = cursor_expired
 
 
 class BuyerViewing:
@@ -231,19 +294,25 @@ class Message(BaseOrderInfo):
 
     :param determine_msg_type: определять ли тип сообщения.
     :type determine_msg_type: :obj:`bool`, опционально
+
+    :param node_name: буквенный ID чата из ответа FunPay (node.name, например users-123-456 или flood-...).
+    :type node_name: :obj:`str` or :obj:`None`, опционально
     """
 
     def __init__(self, id_: int, text: str | None, chat_id: int | str, chat_name: str | None,
                  interlocutor_id: int | None,
                  author: str | None, author_id: int, html: str,
                  image_link: str | None = None, image_name: str | None = None,
-                 determine_msg_type: bool = True, badge_text: Optional[str] = None, tag: Optional[str] = None):
+                 determine_msg_type: bool = True, badge_text: Optional[str] = None, tag: Optional[str] = None,
+                 node_name: str | None = None):
         self.id: int = id_
         """ID сообщения."""
         self.text: str | None = text
         """Текст сообщения."""
         self.chat_id: int | str = chat_id
         """ID чата."""
+        self.node_name: str | None = node_name or None
+        """Буквенный ID чата из ответа FunPay (users-X-Y, flood-... и т.д.) или None, если его нет."""
         self.chat_name: str | None = chat_name
         """Название чата."""
         self.interlocutor_id: int | None = interlocutor_id
@@ -419,6 +488,11 @@ class OrderShortcut(BaseOrderInfo):
         """HTML код виджета заказа."""
         BaseOrderInfo.__init__(self)
 
+    @property
+    def node_name(self) -> str | int:
+        """Буквенный ID чата заказа (users-X-Y). То же, что :attr:`chat_id` - для единообразия с сообщениями и чатами."""
+        return self.chat_id
+
     def parse_amount(self) -> int:
         """
         Парсит кол-во купленного товара (ищет подстроку по регулярному выражению).
@@ -445,7 +519,7 @@ class Side:
         self.id: int = id_
         self.name = name
 
-class Order:
+class Order(BaseOrderInfo):
     """
     Данный класс представляет заказ со страницы https://funpay.com/orders/<ORDER_ID>/
 
@@ -467,8 +541,8 @@ class Order:
     :param fields: поля оплаченного лота.
     :type fields: :obj:`dict` of :class:`FunPayAPI.types.LotField`
 
-    :param amount: количество товара.
-    :type amount: :obj:`int`
+    :param amount: количество товара (может быть дробным).
+    :type amount: :obj:`int` or :obj:`float`
 
     :param sum_: сумма заказа.
     :type sum_: :obj:`float`
@@ -502,6 +576,18 @@ class Order:
 
     :param locale: локаль заказа.
     :type locale: :obj:`Literal["ru", "en", "uk"]`
+
+    :param date: дата создания заказа.
+    :type date: :class:`datetime.datetime` or :obj:`None`, опционально
+
+    :param subcategory_name: название подкатегории, к которой относится заказ.
+    :type subcategory_name: :obj:`str`, опционально
+
+    :param api_description: строка описания заказа от FunPay (как в списке продаж/покупок, на языке запроса).
+    :type api_description: :obj:`str`, опционально
+
+    :param offer_id: ID заказанного лота (лот после заказа мог быть изменен или удален).
+    :type offer_id: :obj:`int` or :obj:`None`, опционально
     """
     def __init__(self, id_: str, status: OrderStatuses, subcategory: SubCategory | None,
                  server: Server | None, side: Side | None,
@@ -509,7 +595,9 @@ class Order:
                  buyer_id: int, buyer_username: str | None,
                  seller_id: int, seller_username: str | None,
                  chat_id: str | int,
-                 review: Review | None, order_secrets: list[str], locale: Literal["ru", "en", "uk"]):
+                 review: Review | None, order_secrets: list[str], locale: Literal["ru", "en", "uk"],
+                 date: datetime.datetime | None = None, subcategory_name: str = "",
+                 api_description: str = "", offer_id: int | None = None):
         self.id: str = id_ if not id_.startswith("#") else id_[1:]
         """ID заказа."""
         self.status: OrderStatuses = status
@@ -534,7 +622,7 @@ class Order:
         """ID чата."""
         self.review: Review | None = review
         """Объект отзыва заказа."""
-        self.amount: int = amount
+        self.amount: int | float = amount
         """Количество."""
         self.locale: Literal["ru", "en"] = "en" if locale == "en" else "ru"
         """Язык заказа (для выбора значений по умолчанию для краткого/подробного описания)."""
@@ -546,6 +634,64 @@ class Order:
         """Выбранная сторона."""
         self.order_secrets: list[str] = order_secrets
         """Список товаров автовыдачи FunPay заказа."""
+        self.date: datetime.datetime | None = date
+        """Дата создания заказа (как в списке продаж)."""
+        self.subcategory_name: str = subcategory_name
+        """Название подкатегории, к которой относится заказ."""
+        self.api_description: str = api_description
+        """Строка описания заказа от FunPay (может быть пустой, формулировки меняются на стороне сайта)."""
+        self.offer_id: int | None = offer_id
+        """ID заказанного лота (None - заказ не лота или поле не получено). Лот мог быть изменен или удален."""
+        self.html: str = ""
+        """HTML код виджета заказа (всегда пустой: заказ получен через API)."""
+        self.is_event_order: bool = False
+        """Заказ из события Runner'а (см. :meth:`for_event`)."""
+        BaseOrderInfo.__init__(self)
+        # заказ уже полный: Cardinal.get_order_from_object не должен запрашивать его повторно
+        self._order = self
+        self._order_attempt_made = True
+
+    @property
+    def price(self) -> float:
+        """Цена заказа. То же, что :attr:`sum` - как у :class:`OrderShortcut`."""
+        return self.sum
+
+    @property
+    def description(self) -> str:
+        """
+        Описание заказа как в списке продаж: строка от FunPay (:attr:`api_description`), а если ее нет - собирается
+        из полей заказа (единицы измерения числовых полей, например "4кк фейма", в нее не попадают).
+        """
+        if self.api_description:
+            return self.api_description
+        parts = [i.name for i in (self.server, self.side) if i]
+        parts.append(self.short_description)
+        parts.extend(self.get_field_value_any(key) for key in self.fields
+                     if key not in ("payment_msg", "desc", "summary"))
+        if self.amount and self.amount > 1:
+            parts.append(f"{self.amount} {'pcs.' if self.locale == 'en' else 'шт.'}")
+        parts.append(self.player)
+        return ", ".join(str(i) for i in parts if i)
+
+    def for_event(self) -> Order:
+        """
+        Копия заказа для событий :class:`FunPayAPI.updater.events.NewOrderEvent` и
+        :class:`FunPayAPI.updater.events.OrderStatusChangedEvent`: там, где раньше был :class:`OrderShortcut`.
+        Отличается тем, что ее строковое представление и переменные описания в текстах - как у него,
+        а :meth:`cardinal.Cardinal.get_order_from_object` возвращает исходный заказ.
+        """
+        order = copy.copy(self)
+        order.is_event_order = True
+        order.amount = self.amount or 1  # может быть дробным
+        order.buyer_username = self.buyer_username or ""
+        order.date = self.date or datetime.datetime.now()
+        order._order = self
+        return order
+
+    @property
+    def node_name(self) -> str | int:
+        """Буквенный ID чата заказа (users-X-Y). То же, что :attr:`chat_id` - для единообразия с сообщениями и чатами."""
+        return self.chat_id
 
     def get_field(self, key: str) -> LotField | None:
         """
@@ -659,7 +805,7 @@ class Order:
         return self.player
 
     def __str__(self):
-        return f"#{self.id}"
+        return self.description if self.is_event_order else f"#{self.id}"
 
 
 class Category:
@@ -1077,10 +1223,20 @@ class LotPage:
 
     :param seller_username: Юзернейм продавца.
     :type seller_username: :obj:`str`
+
+    :param subcategory_id: ID подкатегории.
+    :type subcategory_id: :obj:`int` or :obj:`None`
+
+    :param price: Цена лота «от» (минимальная среди способов оплаты формы покупки, как в таблице раздела).
+    :type price: :obj:`float` or :obj:`None`
+
+    :param currency: Валюта цены.
+    :type currency: :obj:`Currency`
     """
 
     def __init__(self, lot_id: int, subcategory: SubCategory | None, short_description: str | None,
-                 full_description: str | None, image_urls: list[str], seller_id: int, seller_username: str, ) -> None:
+                 full_description: str | None, image_urls: list[str], seller_id: int, seller_username: str,
+                 subcategory_id: int | None = None, price: float | None = None, currency: Currency = Currency.UNKNOWN) -> None:
         self.lot_id: int = lot_id
         """ID лота"""
         self.subcategory: SubCategory | None = subcategory
@@ -1095,6 +1251,14 @@ class LotPage:
         """"ID продавца"""
         self.seller_username: str = seller_username
         """Юзернейм продавца"""
+        self.subcategory_id: int | None = (subcategory_id if subcategory_id is not None
+                                           else (subcategory.id if subcategory else None))
+        """ID подкатегории (доступен и тогда, когда сам объект подкатегории неизвестен - например, у анонимного аккаунта)"""
+        self.price: float | None = price
+        """Цена лота для покупателя (как в таблице раздела, «от X»): минимальная цена среди способов оплаты формы покупки.
+        None, если форму покупки на странице распарсить не удалось."""
+        self.currency: Currency = currency
+        """Валюта, в которой указана :attr:`price` (зависит от куки cy / валюты аккаунта)."""
 
     @property
     def seller_url(self) -> str:
@@ -1476,36 +1640,51 @@ class Balance:
     """
     Данный класс представляет информацию о балансе аккаунта.
 
+    Значения, о которых нет информации, равны None:
+    - :meth:`FunPayAPI.account.Account.get_balance` (страница лота): общий и доступный к выводу баланс,
+      deals - None;
+    - :meth:`FunPayAPI.account.Account.get_api_balance` / :attr:`FunPayAPI.account.Account.balance`
+      (`/api/account/get`): общий баланс и баланс сделок, available_* - None.
+
     :param total_rub: общий рублёвый баланс.
-    :type total_rub: :obj:`float`
+    :type total_rub: :obj:`float` or :obj:`None`
 
     :param available_rub: доступный к выводу рублёвый баланс.
-    :type available_rub: :obj:`float`
+    :type available_rub: :obj:`float` or :obj:`None`
 
     :param total_usd: общий долларовый баланс.
-    :type total_usd: :obj:`float`
+    :type total_usd: :obj:`float` or :obj:`None`
 
     :param available_usd: доступный к выводу долларовый баланс.
-    :type available_usd: :obj:`float`
+    :type available_usd: :obj:`float` or :obj:`None`
 
     :param total_eur: общий евро баланс.
-    :param available_eur: :obj:`float`
+    :type total_eur: :obj:`float` or :obj:`None`
+
+    :param available_eur: доступный к выводу евро баланс.
+    :type available_eur: :obj:`float` or :obj:`None`
+
+    :param deals: баланс сделок (только в рублях).
+    :type deals: :obj:`float` or :obj:`None`
     """
 
-    def __init__(self, total_rub: float, available_rub: float, total_usd: float, available_usd: float,
-                 total_eur: float, available_eur: float):
-        self.total_rub: float = total_rub
+    def __init__(self, total_rub: float | None, available_rub: float | None, total_usd: float | None,
+                 available_usd: float | None, total_eur: float | None, available_eur: float | None,
+                 deals: float | None = None):
+        self.total_rub: float | None = total_rub
         """Общий рублёвый баланс."""
-        self.available_rub: float = available_rub
-        """Доступный к выводу рублёвый баланс."""
-        self.total_usd: float = total_usd
+        self.available_rub: float | None = available_rub
+        """Доступный к выводу рублёвый баланс (None - нет информации)."""
+        self.total_usd: float | None = total_usd
         """Общий долларовый баланс."""
-        self.available_usd: float = available_usd
-        """Доступный к выводу долларовый баланс."""
-        self.total_eur: float = total_eur
+        self.available_usd: float | None = available_usd
+        """Доступный к выводу долларовый баланс (None - нет информации)."""
+        self.total_eur: float | None = total_eur
         """Общий евро баланс."""
-        self.available_eur: float = available_eur
-        """Доступный к выводу евро баланс."""
+        self.available_eur: float | None = available_eur
+        """Доступный к выводу евро баланс (None - нет информации)."""
+        self.deals: float | None = deals
+        """Баланс сделок в рублях (None - нет информации)."""
 
 
 class PaymentMethod:

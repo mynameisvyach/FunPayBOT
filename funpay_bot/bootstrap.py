@@ -147,12 +147,13 @@ async def live(cfg, state):
                     LOG.exception("Ошибка планировщика")
                 await asyncio.sleep(2)
 
-        from .updates import check_once
+        from .updates import check_api_once, check_once
 
         tasks = [
             asyncio.create_task(poll_fp()),
             asyncio.create_task(scheduler()),
             asyncio.create_task(check_once(app)),
+            asyncio.create_task(check_api_once(app)),
         ]
         try:
             # Explicit cursor persistence; process updates sequentially, never run user handlers concurrently.

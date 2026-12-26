@@ -13,10 +13,10 @@ from main import VERSION as VERSION
 BOT_NAME = "FunPay BOT"
 
 
-API_TAG = "v0.1.17.15"
+API_TAG = "v0.1.18.2"
 
 
-API_REVISION = "c09dd13be25072bb3d5cdbba33d1e0d70e477710"
+API_REVISION = "a0bbcc150188f6ea1d84df723ab631f459cedd84"
 
 
 ROOT = Path(__file__).resolve().parent.parent
