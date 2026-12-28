@@ -1,6 +1,7 @@
 """Remove only a managed GitHub installation, keeping local files."""
 import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -13,7 +14,10 @@ ROOT = Path(__file__).resolve().parent
 
 def uninstall():
     marker = ROOT / ".funpay-install"
-    if ROOT != (Path.home() / "FunPayBOT").resolve() or not marker.is_file() or marker.is_symlink():
+    directories = {(Path.home() / "FunPayBOT").resolve()}
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        directories.add(Path("/home/FunPayBOT"))
+    if ROOT not in directories or not marker.is_file() or marker.is_symlink():
         sys.exit("Нет метки установки с GitHub. Файлы не удалены.")
     files = json.loads(marker.read_text(encoding="utf-8"))
     if not {"main.py", "uninstall.py", "funpay_bot/service.py"} <= files.keys():

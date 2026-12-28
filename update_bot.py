@@ -1,5 +1,6 @@
-"""Update an existing installation from a freshly unpacked GitHub archive."""
+"""Update an existing installation from a staged GitHub revision."""
 
+import argparse
 from contextlib import contextmanager
 import hashlib
 import json
@@ -110,7 +111,7 @@ def update_lock(root):
         lock.rmdir()
 
 
-def update(root, *, prepared=None):
+def update(root, *, prepared=None, yes=False):
     # The Telegram caller owns process.lock and has joined all workers.
     source = prepared if prepared is not None else SOURCE
     if root.is_symlink() or root.resolve() != root or root == source:
@@ -170,7 +171,7 @@ def update(root, *, prepared=None):
         raise RuntimeError(
             "Обнаружены локальные правки. Используйте установку из терминала."
         )
-    if prepared is None and input("Обновить FunPayBOT? [д/Н] ").strip().lower() not in {
+    if prepared is None and not yes and input("Обновить FunPayBOT? [д/Н] ").strip().lower() not in {
         "да",
         "д",
         "yes",
@@ -284,8 +285,11 @@ def update(root, *, prepared=None):
 
 if __name__ == "__main__":
     try:
-        root = Path(sys.argv[1])
-        with update_lock(root):
-            update(root)
+        parser = argparse.ArgumentParser()
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("--yes", action="store_true")
+        args = parser.parse_args()
+        with update_lock(args.directory):
+            update(args.directory, yes=args.yes)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"Ошибка обновления: {error}")

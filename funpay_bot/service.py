@@ -42,7 +42,7 @@ WantedBy={target}
 """
 
 
-def linux(remove=False):
+def linux(remove=False, *, enable=False, restart=False):
     ctl, unit = systemd()
     system = len(ctl) == 1
     content = unit_text(system)
@@ -62,7 +62,7 @@ def linux(remove=False):
         with unit.open("x") as f:
             f.write(content)
     subprocess.run([*ctl, "daemon-reload"], check=True)
-    subprocess.run([*ctl, "start", NAME], check=True)
+    subprocess.run([*ctl, "restart" if restart else "start", NAME], check=True)
     time.sleep(2)
     print("Команды управления службой:")
     for action, label in [
@@ -75,7 +75,7 @@ def linux(remove=False):
     subprocess.run([*ctl, "is-active", NAME], check=True)
     if subprocess.run([*ctl, "is-enabled", "--quiet", NAME]).returncode == 0:
         print("Автозапуск уже включён.")
-    elif input("Включить автозапуск сейчас? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
+    elif enable or input("Включить автозапуск сейчас? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
         subprocess.run([*ctl, "enable", NAME], check=True)
     else:
         return
@@ -92,19 +92,19 @@ def linux(remove=False):
             print('Позже выполните sudo loginctl enable-linger "$USER"')
 
 
-def manage(remove=False):
+def manage(remove=False, *, enable=False):
     if sys.platform == "win32":
         subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "task.ps1"),
                         "Remove" if remove else "Install"], check=True)
     elif sys.platform.startswith("linux"):
-        linux(remove)
+        linux(remove, enable=enable)
     else:
         raise RuntimeError("Фоновый запуск поддерживается на Windows и Linux с systemd")
 
 
-def install_service():
+def install_service(*, enable=False):
     try:
-        manage()
+        manage(enable=enable)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Ошибка настройки фонового запуска: {error}", file=sys.stderr)
         print("Проверьте службу и data/log.log. Для ручного запуска после остановки "

@@ -592,7 +592,10 @@ def main():
     mode.add_argument("--run", action="store_true")
     mode.add_argument("--plugin-setup", metavar="PLUGIN_ID")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
+    parser.add_argument("--enable-service", action="store_true")
     args = parser.parse_args()
+    if args.enable_service and not args.install:
+        parser.error("--enable-service используется с --install")
     if not ensure_runtime_dependencies():
         return
     guard = SingleProcess(args.config.resolve().parent / "data")
@@ -610,7 +613,7 @@ def main():
         from .service import install_service
 
         guard.file.close()
-        install_service()
+        install_service(enable=args.enable_service)
         return
     directory = cfg.path.parent / "data"
     setup_logs(cfg, directory)
