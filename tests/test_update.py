@@ -1,3 +1,4 @@
+import sys
 import json
 from pathlib import Path
 import tempfile
@@ -92,3 +93,42 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             updater.update(self.root)
         self.assertFalse((self.root / updater.MARKER).exists())
+
+    def test_quick_update_preserves_stopped_service_without_prompt(self):
+        import setup_github
+
+        self.runner.status.return_value = "stopped"
+        self.enterContext(patch.dict("os.environ", FUNPAY_QUICK_YES="1"))
+        self.enterContext(patch.object(sys, "argv", ["setup_github.py", "--directory", str(self.root)]))
+        is_dir = Path.is_dir
+        self.enterContext(patch.object(Path, "is_dir", lambda p: str(p) == "/run/systemd/system" or is_dir(p)))
+        self.enterContext(patch.object(setup_github, "download", return_value=self.src))
+        run = self.enterContext(patch("subprocess.run"))
+        setup_github.install()
+        run.assert_called_once_with(
+            [sys.executable, "-B", str(self.src / "update_bot.py"), str(self.root), "--yes"],
+            cwd=self.src, check=True,
+        )
+        updater.update(self.root, yes=True)
+        self.reply.assert_not_called()
+        self.runner.start.assert_not_called()
+        self.assertEqual((self.root / "funpay_bot/bootstrap.py").read_text(), "archive")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "systemd")
+    def test_quick_install_enables_service_and_linger_without_prompt(self):
+        from funpay_bot import service
+
+        (self.root / ".venv/bin").mkdir(parents=True)
+        (self.root / ".venv/bin/python").touch()
+        ctl = ["systemctl", "--user"]
+        self.enterContext(patch.dict("os.environ", FUNPAY_QUICK_YES="1"))
+        self.enterContext(patch.object(service, "ROOT", self.root))
+        self.enterContext(patch.object(service, "systemd", return_value=(ctl, self.root / service.NAME)))
+        self.enterContext(patch("pwd.getpwuid")).return_value.pw_name = "test-quick-user"
+        self.enterContext(patch("time.sleep"))
+        run = self.enterContext(patch("subprocess.run"))
+        run.return_value.returncode = 1
+        service.linux()
+        run.assert_any_call([*ctl, "enable", service.NAME], check=True)
+        run.assert_any_call(["sudo", "loginctl", "enable-linger", "test-quick-user"], check=True)
+        self.reply.assert_not_called()

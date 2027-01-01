@@ -158,7 +158,7 @@ def install():
         source = download(Path(tmp))
         if existing:
             command = [sys.executable, "-B", str(source / "update_bot.py"), str(dest)]
-            if args.enable_service:
+            if args.enable_service or os.getenv("FUNPAY_QUICK_YES") == "1":
                 command.append("--yes")
             subprocess.run(command, cwd=source, check=True)
             seeded = seed_personal_files(seed, dest)

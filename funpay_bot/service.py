@@ -73,9 +73,10 @@ def linux(remove=False, *, enable=False, restart=False):
         print(f"{label}: {' '.join(ctl)} {action} {NAME}")
     print(f"Журнал: {ROOT / 'data/log.log'}")
     subprocess.run([*ctl, "is-active", NAME], check=True)
+    quick_yes = os.getenv("FUNPAY_QUICK_YES") == "1"
     if subprocess.run([*ctl, "is-enabled", "--quiet", NAME]).returncode == 0:
         print("Автозапуск уже включён.")
-    elif enable or input("Включить автозапуск сейчас? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
+    elif quick_yes or enable or input("Включить автозапуск сейчас? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
         subprocess.run([*ctl, "enable", NAME], check=True)
     else:
         return
@@ -86,7 +87,7 @@ def linux(remove=False, *, enable=False, restart=False):
     if not (Path("/var/lib/systemd/linger") / username).exists():
         print("Сейчас служба запускается при входе. Для запуска при загрузке "
               "и работы после выхода нужно включить linger для всех служб пользователя.")
-        if input("Включить linger через sudo? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
+        if quick_yes or input("Включить linger через sudo? [д/Н] ").strip().lower() in {"да", "д", "yes", "y"}:
             subprocess.run(["sudo", "loginctl", "enable-linger", username], check=True)
         else:
             print('Позже выполните sudo loginctl enable-linger "$USER"')

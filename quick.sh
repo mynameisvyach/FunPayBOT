@@ -22,4 +22,5 @@ if ! python_supported; then
     exit 1
 fi
 script=$(curl -fsSL https://raw.githubusercontent.com/mynameisvyach/FunPayBOT/main/setup_github.py)
+export FUNPAY_QUICK_YES=1
 exec python3 -c "$script" "$@"
