@@ -1388,6 +1388,21 @@ class ManagementFeatures:
                 row["status"] = "cancelled"
                 self.state.save()
                 continue
+            # A queued completion template can still ask the buyer to confirm.
+            if key.startswith("fulfillment:") or key.endswith(":done"):
+                try:
+                    current = await self.fp.order_status(row["event"]["order_id"])
+                except Exception:
+                    LOG.warning("Проверка перед сообщением о выполнении отложена", exc_info=True)
+                    current = None
+                if not current:
+                    row["due"] = now + 60
+                    self.state.save()
+                    continue
+                if current["status"] != "PAID" or current.get("has_review"):
+                    row["status"] = "cancelled"
+                    self.state.save()
+                    continue
             action = self.state.d["actions"].get(row["action"], {})
             if action.get("status") in ("pending", "unknown"):
                 row["status"] = "unknown"

@@ -110,12 +110,13 @@ async def live(cfg, state):
                                     state.d["inbox"].setdefault(event["id"], event)
                             if events:
                                 state.save()
-                            try:
-                                await app.reconcile_sales()
-                            except Exception:
-                                LOG.exception("Сверка продаж отложена")
                             recovered = 0
-                            for key, event in list(state.d["inbox"].items()):
+                            # Keep live payments ahead of subsequent buyer replies.
+                            pending = sorted(
+                                state.d["inbox"].items(),
+                                key=lambda pair: pair[1].get("kind") == "paid_card",
+                            )
+                            for key, event in pending:
                                 if event.get("due", 0) > time.time():
                                     continue
                                 if event.get("kind") == "paid_card":
@@ -133,6 +134,10 @@ async def live(cfg, state):
                                     continue
                                 del state.d["inbox"][key]
                                 state.save()
+                            try:
+                                await app.reconcile_sales()
+                            except Exception:
+                                LOG.exception("Сверка продаж отложена")
                 except Exception as e:
                     app.counts["errors"] += 1
                     LOG.exception("Ошибка опроса FunPay")
@@ -151,6 +156,7 @@ async def live(cfg, state):
 
         tasks = [
             asyncio.create_task(poll_fp()),
+            asyncio.create_task(app.history_worker()),
             asyncio.create_task(scheduler()),
             asyncio.create_task(check_once(app)),
             asyncio.create_task(check_api_once(app)),

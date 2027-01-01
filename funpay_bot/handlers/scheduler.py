@@ -243,7 +243,7 @@ class SchedulerMixin:
                             current["status"] == "REFUNDED"
                             or (
                                 job["section"] == "CONFIRMREMINDER"
-                                and current["status"] != "PAID"
+                                and (current["status"] != "PAID" or current.get("has_review"))
                             )
                             or (
                                 job["section"] == "REVIEWREMINDER"

@@ -13,6 +13,7 @@ import time
 from decimal import Decimal
 
 from .finance import money
+from .message_time import TimedMessages, message_time
 from .lot_files import save_lot_once
 from .lot_tools import export_images, validate_images
 from .metadata import ROOT, human_time
@@ -705,7 +706,10 @@ class FunPayClient(FunPayOperations):
         proxy = self.cfg.get("FunPay", "proxy")
         if not self.cfg.get("FunPay", "golden_key"):
             raise ValueError("Не задан golden_key")
-        self.account = Account(
+        class ChatAccount(TimedMessages, Account):
+            pass
+
+        self.account = ChatAccount(
             self.cfg.get("FunPay", "golden_key"),
             user_agent=self.cfg.get("FunPay", "user_agent") or None,
             requests_timeout=20,
@@ -762,7 +766,8 @@ class FunPayClient(FunPayOperations):
         result = []
         name = type(event).__name__
         if name == "InitialChatEvent":
-            result.append({"kind": "baseline", "chat": str(event.chat.id)})
+            result.append({"kind": "baseline", "chat": str(event.chat.id),
+                           "latest": getattr(event.chat, "node_msg_id", None)})
         elif name == "NewMessageEvent":
             m = event.message
             result.append(
@@ -773,6 +778,7 @@ class FunPayClient(FunPayOperations):
                     "username": m.chat_name or str(m.chat_id),
                     "chat_name": m.chat_name or str(m.chat_id),
                     "message_text": str(m),
+                    "sent_time": message_time(m, self.cfg),
                     "buyer_id": m.interlocutor_id,
                     "text": m.text or "",
                     "photo": m.image_link,
@@ -933,8 +939,15 @@ class FunPayClient(FunPayOperations):
         except Exception:
             LOG.exception("Ошибка парсера Runner: типы объектов=%s", types)
             raise
+        # Runner emits the feed item immediately before the derived order events.
+        # Only the feed timestamp identifies when the buyer actually confirmed.
+        closed = {}
         for event in events:
             name = type(event).__name__
+            if name == "OrderFeedEvent":
+                item = event.feed_event
+                if item.type == "order.closed" and item.role == "seller" and not event.is_repeat:
+                    closed[item.order_id] = item.created_at.timestamp()
             if name in ("OrderFeedEvent", "FeedSyncEvent", "InitialOrderEvent"):
                 # Only NewOrderEvent / OrderStatusChangedEvent drive sale handling.
                 continue
@@ -952,7 +965,11 @@ class FunPayClient(FunPayOperations):
                 + str(getattr(getattr(event, "message", None), "id", id(event)))
             )
             try:
-                result.extend(self.normalize_event(event))
+                normalized = self.normalize_event(event)
+                for entry in normalized:
+                    if entry.get("status") == "CLOSED" and entry["order_id"] in closed:
+                        entry["closed_at"] = closed[entry["order_id"]]
+                result.extend(normalized)
                 self.pending_events.pop(key, None)
             except Exception:
                 LOG.exception(

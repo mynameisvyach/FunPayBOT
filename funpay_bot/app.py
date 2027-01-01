@@ -18,6 +18,7 @@ from .framework import (
 )
 from .handlers.automation_ui import AutomationUIMixin
 from .handlers.chats import ChatsMixin
+from .handlers.history import HistoryMixin
 from .handlers.orders import OrdersMixin
 from .handlers.reports import ReportsMixin
 from .handlers.scheduler import SchedulerMixin
@@ -34,6 +35,7 @@ class App(
     AutomationUIMixin,
     UpdatesMixin,
     ChatsMixin,
+    HistoryMixin,
     SchedulerMixin,
     ReportsMixin,
     ManagementFeatures,
@@ -69,6 +71,8 @@ class App(
         self.counts = {"events": 0, "duplicates": 0, "errors": 0}
         self.last_event = "—"
         self.baseline = set()
+        self.history_queue = {}
+        self.history_ready = asyncio.Event()
         self.lot_locks = {}
         self.lot_dumper = CoreLotDumper(self)
         self.service_pending = {}
@@ -81,7 +85,10 @@ class App(
         await self.topic("orders", "📦 Заказы")
         await self.reload_plugins()
         self._plugins_scan_due = time.time() + 15
-        await self.refresh_all_chat_controls()
+        await self.refresh_all_chat_controls(force=False)
+        for key in list(self.state.d["topics"]):
+            if key.startswith("chat:") and key[5:] not in self.baseline:
+                self.queue_chat_history(key[5:])
         await self.menu()
         for row in self.state.d.get("notification_outbox", {}).values():
             if row.get("status") == "sending":

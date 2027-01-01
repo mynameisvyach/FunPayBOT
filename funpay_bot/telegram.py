@@ -30,7 +30,15 @@ class Telegram:
             cfg.get("Telegram", "token"), session=AiohttpSession(proxy=proxy)
         )
         self.gate = asyncio.Lock()
-        self.next_send = 0.0
+        self.last_send = self.send_budget = 0.0
+
+    def send_delay(self, now):
+        # Short bursts for topic creation, then one request every 3.8 s.
+        return max(0, self.last_send + 1.1 - now, self.send_budget - 3 * 3.8 - now)
+
+    def record_send(self, now):
+        self.last_send = now
+        self.send_budget = max(now, self.send_budget) + 3.8
 
     async def call(self, method, **kw):
         from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
@@ -60,6 +68,12 @@ class Telegram:
         if isinstance(kw.get("document"), tuple):
             name, body = kw["document"]
             kw["document"] = BufferedInputFile(body, filename=name)
+        if method == "edit_message_media" and "document" in kw:
+            from aiogram.types import InputMediaDocument
+
+            kw["media"] = InputMediaDocument(
+                media=kw.pop("document"), caption=kw.pop("caption", None)
+            )
         # No retry of ambiguous network errors for mutating operations.
         async with (
             contextlib.AsyncExitStack()
@@ -75,11 +89,11 @@ class Telegram:
             )
             for attempt in range(3):
                 if paced:
-                    await asyncio.sleep(max(0, self.next_send - time.monotonic()))
+                    await asyncio.sleep(self.send_delay(time.monotonic()))
                 try:
                     value = await getattr(self.bot, method)(**kw)
                     if paced:
-                        self.next_send = time.monotonic() + 3.1
+                        self.record_send(time.monotonic())
                     value = (
                         value.model_dump() if hasattr(value, "model_dump") else value
                     )
@@ -129,7 +143,7 @@ class Telegram:
                         and "TOPIC_NOT_MODIFIED" in str(e).upper()
                     ):
                         if paced:
-                            self.next_send = time.monotonic() + 3.1
+                            self.record_send(time.monotonic())
                         return True
                     if (
                         method == "edit_message_text"

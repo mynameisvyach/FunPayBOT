@@ -11,6 +11,7 @@ from funpay_bot.app import App
 from funpay_bot.config import Config
 from funpay_bot.framework import PluginConfigStore
 from funpay_bot.funpay import FunPayClient
+from funpay_bot.message_time import TimedMessages, message_time
 from funpay_bot.management import BackupArchive, apply_pending_restore
 from funpay_bot.storage import State
 
@@ -39,6 +40,145 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                               get_order=Mock(return_value=self.details))
         self.fp.account.get_sales.__name__ = "get_sales"
         self.fp.account.get_order.__name__ = "get_order"
+
+    async def test_confirmation_only_for_live_unreviewed_order(self):
+        self.cfg.set("CONFIRMATIONREPLY", "enabled", "true")
+        self.cfg.set("REVIEWREMINDER", "enabled", "true")
+        self.app.send_buyer = AsyncMock()
+        self.app.schedule = Mock()
+        self.fp.order_status = AsyncMock()
+        event = {"order_id": "TEST", "closed_at": self.app.started + 1}
+        for result in ({"status": "REFUNDED", "has_review": False},
+                       {"status": "CLOSED", "has_review": True}, None, {}):
+            self.fp.order_status.return_value = result
+            await self.app.confirmation_reply(event)
+        self.fp.order_status.side_effect = TimeoutError
+        with self.assertLogs(level="WARNING"):
+            await self.app.confirmation_reply(event)
+        self.app.send_buyer.assert_not_awaited()
+        self.app.schedule.assert_not_called()
+        self.fp.order_status.side_effect = None
+        self.fp.order_status.return_value = {"status": "CLOSED", "has_review": False}
+        await self.app.confirmation_reply(event)
+        self.app.send_buyer.assert_awaited_once()
+        self.app.schedule.assert_called_once_with("REVIEWREMINDER", event)
+
+    async def test_offline_close_records_sale_silently(self):
+        self.cfg.set("CONFIRMATIONREPLY", "enabled", "true")
+        self.app.send_buyer = AsyncMock()
+        self.app.schedule = Mock()
+        self.details.status = Obj(name="CLOSED")
+        event = self.fp.sale_event(self.sale)
+        await self.app.confirmation_reply(event)
+        await self.app.handle_event(dict(event, closed_at=self.app.started - 60))
+        self.assertEqual(self.data["ledger"]["TEST"]["handled_status"], "CLOSED")
+        self.app.send_buyer.assert_not_awaited()
+        self.app.schedule.assert_not_called()
+
+    async def test_queued_fulfillment_cancelled_when_closed(self):
+        self.cfg.set("SellerStatus", "online", "true")
+        self.fp.order_status = AsyncMock(return_value={"status": "CLOSED", "has_review": False})
+        self.app.send_buyer = AsyncMock()
+        row = {"status": "retry", "due": 0, "event": {"order_id": "TEST"}}
+        self.data["notification_outbox"] = {"fulfillment:TEST": row}
+        await self.app.notification_outbox_tick(time.time())
+        self.assertEqual(row["status"], "cancelled")
+        self.app.send_buyer.assert_not_awaited()
+
+    def history_message(self, mid):
+        return Obj(id=mid, chat_id=3, author_id=2, author="buyer",
+                   original_time=f"2026-03-04T08:{mid:02}:00Z",
+                   text=f"line <{mid}>", image_link=None)
+
+    async def test_existing_topic_only_recovers_gap(self):
+        self.cfg.set("SellerStatus", "online", "true")
+        snapshot = {"kind": "baseline", "chat": "3", "latest": 12}
+        await self.app.handle_event(snapshot)
+        self.assertFalse(self.app.history_queue)
+        self.data["topics"]["chat:3"] = 42
+        self.state.finish_event({"id": "m:3:10"})
+        await self.app.handle_event(snapshot)
+        self.assertIn("3", self.app.history_queue)
+        self.fp.account.get_chat_history = Mock()
+        self.fp.invoke = AsyncMock(return_value=[self.history_message(n) for n in (13, 12, 11, 10)])
+        await self.app.restore_chat("3", 42, 12)
+        text = self.app.tg.call.await_args.kwargs["text"]
+        self.assertLess(text.index("&lt;11"), text.index("&lt;12"))
+        self.assertNotIn("&lt;10", text)
+        self.assertNotIn("&lt;13", text)
+        self.app.history_queue.clear()
+        await self.app.handle_event(snapshot)
+        self.assertFalse(self.app.history_queue)
+        self.plugin.event.assert_not_called()
+        self.app.automate_message.assert_not_called()
+
+    async def test_new_topic_delivers_live_before_paginated_history(self):
+        self.cfg.set("SellerStatus", "online", "true")
+        async def create(key, title):
+            self.data["topics"][key] = 42
+        self.app.topic.side_effect = create
+        self.app.tg.call.return_value = {"message_id": 25}
+        self.fp.account.get_chat_history = Mock()
+        msg = self.history_message
+        old = msg(1)
+        old.text = "a" * 4000
+        self.fp.invoke = AsyncMock(side_effect=[[msg(4), msg(3), msg(2)], [msg(2), old]])
+        await self.app.handle_event({"kind": "message", "id": "m:3:4", "chat": "3",
+                                     "sent_time": "04.03.2026 11:04",
+                                     "text": "latest", "username": "buyer"})
+        self.assertIn("Загружаю", self.app.tg.call.await_args_list[0].kwargs["text"])
+        self.assertIn("11:04", self.app.tg.call.await_args.kwargs["text"])
+        self.fp.invoke.assert_not_awaited()
+        self.assertIn("latest", self.app.tg.call.await_args.kwargs["text"])
+        self.assertEqual(self.app.history_queue["3"][:2], (42, 4))
+        await self.app.restore_chat("3", 42, 4)
+        self.assertEqual(self.fp.invoke.await_args.kwargs["last_message_id"], 2)
+        doc = self.app.tg.call.await_args.kwargs["document"][1].decode()
+        self.assertEqual(self.app.tg.call.await_args.args, ("edit_message_media",))
+        self.assertEqual(self.app.tg.call.await_args.kwargs["message_id"], 25)
+        self.assertTrue(doc.endswith("[04.03.2026 11:02] buyer: line <2>\n[04.03.2026 11:03] buyer: line <3>"))
+        self.assertEqual(doc.count("line <2>"), 1)
+        self.app.automate_message.assert_awaited_once()
+        self.plugin.event.assert_awaited_once()
+
+    def test_funpay_json_and_html_clocks(self):
+        class Account:
+            def __parse_messages(self, rows):
+                return [Obj(id=r["id"]) for r in rows]
+
+        class Client(TimedMessages, Account):
+            pass
+
+        m, = Client()._Account__parse_messages([{"id": 9, "timestamp": 1704067200000}])
+        self.assertEqual(message_time(m, self.cfg), "01.01.2024 03:00")
+        self.cfg.set("General", "timezone", "UTC")
+        self.assertEqual(message_time(m, self.cfg), "01.01.2024 00:00")
+        m = Obj(html='<time datetime="2026-03-04T11:03:00+03:00"></time>')
+        self.assertEqual(message_time(m, self.cfg), "04.03.2026 08:03")
+        m.html = '<span class="chat-msg-date">12:30</span>'
+        self.assertEqual(message_time(m, self.cfg), "12:30")
+        m.html = '<div class="chat-msg-text">12:30</div>'
+        self.assertEqual(message_time(m, self.cfg), "время неизвестно")
+
+    async def test_short_history_edits_original_slot_after_restart(self):
+        self.cfg.set("SellerStatus", "online", "true")
+        self.data["topics"]["chat:3"] = 42
+        self.data["chat_meta"] = {"3": {}}
+        self.app.tg.call.return_value = {"message_id": 77}
+        await self.app.reserve_history("3")
+        self.state.finish_event({"id": "m:3:3"})
+        self.state.save()
+        self.app.state = State(self.state.path)
+        self.app.queue_chat_history("3", latest=3)
+        self.fp.account.get_chat_history = Mock()
+        self.fp.invoke = AsyncMock(return_value=[self.history_message(n) for n in (3, 2, 1)])
+        await self.app.restore_chat("3", 42, 3)
+        edit = self.app.tg.call.await_args
+        self.assertEqual(edit.args, ("edit_message_text",))
+        self.assertEqual(edit.kwargs["message_id"], 77)
+        text = edit.kwargs["text"]
+        self.assertLess(text.index("11:01"), text.index("11:02"))
+        self.assertNotIn("11:03", text)
 
     async def test_gap_and_duplicate(self):
         self.data["sales_head"] = ["OLDER"]

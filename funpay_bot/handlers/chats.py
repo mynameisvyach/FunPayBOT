@@ -299,7 +299,7 @@ class ChatsMixin:
             return title.split(" ", 1)[0] if title and not title[0].isalnum() else "🧩"
         return "👤" if action.startswith(("template:", "owner:", "tg:")) else "🤖"
 
-    async def refresh_chat_controls(self, chat, *, force=False):
+    async def refresh_chat_controls(self, chat, *, force=False, pin=True):
         key = "chat:" + str(chat)
         if key not in self.state.d["topics"]:
             return
@@ -329,7 +329,7 @@ class ChatsMixin:
             )
             self.state.d.setdefault("controls_revision", {})[str(chat)] = revision
         current = self.state.d["cards"][key + "/controls"]
-        if self.state.d.get("controls_pinned", {}).get(str(chat)) != current:
+        if pin and self.state.d.get("controls_pinned", {}).get(str(chat)) != current:
             try:
                 await self.telegram_call(
                     "pin_chat_message",
@@ -342,7 +342,7 @@ class ChatsMixin:
                 LOG.exception("Не удалось закрепить заготовки чата %s", chat)
         self.state.save()
 
-    async def refresh_all_chat_controls(self):
+    async def refresh_all_chat_controls(self, *, force=True):
         for key in list(self.state.d["topics"]):
             if key.startswith("chat:"):
                 meta = self.state.d.get("chat_meta", {}).get(key[5:], {})
@@ -351,7 +351,7 @@ class ChatsMixin:
                     await self.topic(key, self.chat_label(key[5:]))
                 elif previous:
                     await self.topic(key, previous)
-                await self.refresh_chat_controls(key[5:], force=True)
+                await self.refresh_chat_controls(key[5:], force=force)
 
     async def send_buyer(self, event, text, action, *, watermark=True, rendered=False):
         if not text or not self.cfg.flag("SellerStatus", "online"):
@@ -493,14 +493,30 @@ class ChatsMixin:
             LOG.warning("Повторная сверка #%s отложена (%s)", key, type(error).__name__)
             return False
 
+    async def confirmation_reply(self, event):
+        key = event["order_id"]
+        self.state.d["jobs"].pop("REVIEWREMINDER:" + key, None)
+        if event.get("history") or (event.get("closed_at") or 0) < self.started:
+            return
+        if not (self.cfg.flag("CONFIRMATIONREPLY") or self.cfg.flag("REVIEWREMINDER")):
+            return
+        try:
+            current = await self.fp.order_status(key)
+        except Exception:
+            LOG.warning("Не удалось проверить отзыв #%s, ответ пропущен", key, exc_info=True)
+            return
+        if not current or current.get("status") != "CLOSED" or current.get("has_review") is not False:
+            return
+        if self.cfg.flag("CONFIRMATIONREPLY"):
+            await self.send_buyer(event, self.cfg.get("CONFIRMATIONREPLY", "text"), "confirm:" + key)
+        self.schedule("REVIEWREMINDER", event)
+
     async def handle_event(self, e):
         if e["kind"] == "paid_card":
             return await self.recover_paid_card(e)
         if e["kind"] == "baseline":
             self.baseline.add(str(e["chat"]))
-            LOG.debug(
-                "Начальный снимок чата %s: старая история не отправляется", e["chat"]
-            )
+            self.queue_chat_history(str(e["chat"]), latest=e.get("latest"))
             return
         if e.get("initial"):
             return
@@ -540,8 +556,12 @@ class ChatsMixin:
             meta["support_chat"] = True
         if e.get("buyer_id"):
             meta["buyer_id"] = e["buyer_id"]
+        previous_thread = self.state.d["topics"].get(key)
         await self.topic(key, self.chat_label(e["chat"]))
-        await self.refresh_chat_controls(e["chat"])
+        defer_pin = e["kind"] == "message" and not previous_thread
+        await self.refresh_chat_controls(e["chat"], pin=not defer_pin)
+        if not previous_thread and key in self.state.d["topics"] and e["chat"].isdigit():
+            await self.reserve_history(e["chat"])
         if e["kind"] == "message":
             if order_id := e.get("paid_order_id"):
                 key_id = "paid-card:" + order_id
@@ -585,7 +605,7 @@ class ChatsMixin:
             if not outgoing.get("mirrored"):
                 await self.chat_message(
                     key,
-                    author,
+                    f"[{html.escape(e.get('sent_time') or 'время неизвестно')}] {author}",
                     body,
                     notify=self.cfg.flag("Notifications", "order_status")
                     if e.get("system")
@@ -639,14 +659,7 @@ class ChatsMixin:
                 self.state.d["ledger"][e["order_id"]].setdefault(
                     "confirmed_at", time.time()
                 )
-                if not e.get("history") and self.cfg.flag("CONFIRMATIONREPLY"):
-                    await self.send_buyer(
-                        e,
-                        self.cfg.get("CONFIRMATIONREPLY", "text"),
-                        "confirm:" + e["order_id"],
-                    )
-                if not e.get("history"):
-                    self.schedule("REVIEWREMINDER", e)
+                await self.confirmation_reply(e)
             if e["status"] in ("CLOSED", "REFUNDED"):
                 self.state.d["jobs"].pop("CONFIRMREMINDER:" + e["order_id"], None)
             if e["status"] == "REFUNDED":
@@ -696,7 +709,14 @@ class ChatsMixin:
             await self.notify(
                 "review", f"⭐ Отзыв по заказу #{e['order_id']}: {e.get('rating', '—')}"
             )
+        if (self.state.d["topics"].get(key) != previous_thread
+                or ("history_slot" in meta and e["chat"] not in self.history_queue
+                    and e["chat"] != getattr(self, "restoring_chat", None))):
+            identity = self.state.message_identity(e["id"])
+            self.queue_chat_history(e["chat"], latest=identity[1] if identity else None, full=True)
         self.state.finish_event(e)
+        if defer_pin:
+            await self.refresh_chat_controls(e["chat"])
         if e["kind"] == "order":
             self.state.d["ledger"][e["order_id"]]["handled_status"] = e["status"]
         self.state.save()

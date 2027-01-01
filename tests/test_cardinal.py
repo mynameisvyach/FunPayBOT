@@ -87,6 +87,38 @@ class FeedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fp.sale_event(order)
 
+    def test_confirmation_timestamp_from_feed(self):
+        fp = FunPayClient(None)
+        runner = fp.runner = Mock()
+        runner.get_updates.return_value = {"objects": []}
+        runner.events_feed.read.return_value = []
+        feed = type("OrderFeedEvent", (), {})()
+        feed.feed_event = NS(type="order.closed", role="seller", order_id="TEST",
+                             created_at=NS(timestamp=lambda: 123))
+        feed.is_repeat = False
+        changed = type("OrderStatusChangedEvent", (), {})()
+        changed.order = NS(id="TEST", buyer_id=2)
+        fp.account = NS(id=1)
+        fp.sale_event = lambda *args, **kw: {"kind": "order", "order_id": "TEST", "status": "CLOSED"}
+        runner.parse_updates.side_effect = lambda _: [feed, changed]
+        self.assertEqual(fp.read_events()[0]["closed_at"], 123)
+        feed.is_repeat = True
+        self.assertNotIn("closed_at", fp.read_events()[0])
+
+    def test_topic_burst_and_sustained_rate(self):
+        from funpay_bot.telegram import Telegram
+
+        tg = Telegram.__new__(Telegram)
+        tg.last_send = tg.send_budget = 0
+        now = 100
+        times = []
+        for _ in range(80):
+            now += tg.send_delay(now)
+            tg.record_send(now)
+            times.append(now)
+        self.assertLess(times[2] - times[0], 3)
+        self.assertTrue(all(b - a >= 60 for a, b in zip(times, times[20:])))
+
     def test_chat_node_key(self):
         fp = FunPayClient(None)
         runner = fp.runner = Mock()
