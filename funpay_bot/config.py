@@ -271,7 +271,7 @@ class Config:
     def owner_id(self):
         return int(self.get("Telegram", "owner_id", "0"))
 
-    def validate(self, telegram=False):
+    def validate(self, telegram=False, *, allow_missing_key=False):
         ZoneInfo(self.get("General", "timezone", "Europe/Moscow"))
         if self.number("FunPay", "poll_seconds", 6) < 3:
             raise ValueError("FunPay.poll_seconds должен быть >= 3")
@@ -280,9 +280,10 @@ class Config:
                 ("Telegram", "token"),
                 ("Telegram", "group_id"),
                 ("Telegram", "owner_id"),
-                ("FunPay", "golden_key"),
                 ("FunPay", "user_agent"),
             ]
+            if not allow_missing_key:
+                required.append(("FunPay", "golden_key"))
             if any(
                 not self.get(section, key) or is_placeholder(self.get(section, key))
                 for section, key in required

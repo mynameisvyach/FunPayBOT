@@ -592,14 +592,20 @@ class FunPayClient(FunPayOperations):
         self.cfg = cfg
         self.lock = asyncio.Lock()
         self.account = self.runner = None
+        self.auth_failed = False
         self.pending_chats = {}
         self.pending_events = {}
         self.poll_heartbeat = 0
         self.last_poll = {}
         self.session_refreshed = time.monotonic()
 
+    def mark_auth_failure(self, error):
+        self.auth_failed = True
+
     async def invoke(self, func, *args, **kw):
         async with self.lock:
+            if self.auth_failed:
+                raise RuntimeError("FunPay ожидает восстановления авторизации")
             lot_request = kw.pop("_lot_request", False)
             if lot_request:
                 await asyncio.sleep(
@@ -616,6 +622,8 @@ class FunPayClient(FunPayOperations):
                 )
                 return result
             except Exception as e:
+                if type(e).__name__ in ("UnauthorizedError", "AccountBlockedError"):
+                    self.mark_auth_failure(e)
                 from .logging_setup import expected_limit
 
                 operation = func.__qualname__.split(".<locals>.")[0].rsplit(".", 1)[-1]
@@ -672,7 +680,7 @@ class FunPayClient(FunPayOperations):
 
         return await self.invoke(read_presence)
 
-    async def check_proxy(self, proxy):
+    async def check_proxy(self, proxy, *, key=None, expected=None):
         """Проверяет авторизацию через отдельную сессию, не меняя рабочий клиент."""
 
         def read():
@@ -680,7 +688,7 @@ class FunPayClient(FunPayOperations):
             from requests.adapters import HTTPAdapter
 
             candidate = Account(
-                self.cfg.get("FunPay", "golden_key"),
+                key if key is not None else self.cfg.get("FunPay", "golden_key"),
                 user_agent=self.cfg.get("FunPay", "user_agent") or None,
                 requests_timeout=8,
                 proxy={"http": proxy, "https": proxy} if proxy else None,
@@ -688,7 +696,8 @@ class FunPayClient(FunPayOperations):
             candidate.session.mount("https://", HTTPAdapter(max_retries=0))
             try:
                 candidate.get()
-                if candidate.id != self.account.id:
+                account_id = self.account.id if key is None else expected
+                if not candidate.id or (account_id is not None and candidate.id != account_id):
                     raise ValueError("FunPay вернул другой аккаунт")
             finally:
                 candidate.session.close()
@@ -696,16 +705,21 @@ class FunPayClient(FunPayOperations):
         await asyncio.wait_for(asyncio.to_thread(read), timeout=12)
 
     async def start(self):
+        from .auth_recovery import valid_key
         from .bootstrap import verify_api
 
-        sys.path.insert(0, str(ROOT / "vendor"))
+        if str(ROOT / "vendor") not in sys.path:
+            sys.path.insert(0, str(ROOT / "vendor"))
         verify_api()
         from FunPayAPI import Account
         from requests.adapters import HTTPAdapter
 
         proxy = self.cfg.get("FunPay", "proxy")
-        if not self.cfg.get("FunPay", "golden_key"):
+
+        if not valid_key(self.cfg.get("FunPay", "golden_key")):
+            self.auth_failed = True
             raise ValueError("Не задан golden_key")
+
         class ChatAccount(TimedMessages, Account):
             pass
 
@@ -717,6 +731,8 @@ class FunPayClient(FunPayOperations):
         )
         # This fork retries POST by default. Disable retries to avoid duplicate writes.
         self.account.session.mount("https://", HTTPAdapter(max_retries=0))
+        # Runner may catch authorization errors internally.
+        self.account.on_auth_error = self.mark_auth_failure
         await self.invoke(self.account.get)
         self.runner = self.make_runner()
         from .logging_setup import log_account_summary

@@ -6,7 +6,7 @@
 
 ![FunPay BOT](assets/banner.png)
 
-![Версия](https://img.shields.io/badge/version-v1.65-2563eb)
+![Версия](https://img.shields.io/badge/version-v1.66-2563eb)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white)
 ![Telegram](https://img.shields.io/badge/Telegram-aiogram-26a5e4?logo=telegram&logoColor=white)
 ![Платформы](https://img.shields.io/badge/Windows%20%7C%20Linux-334155)
@@ -15,7 +15,7 @@
 
 </div>
 
-Бот объединяет работу с аккаунтом FunPay в одной Telegram-супергруппе с темами. Управлять им может владелец, указанный в настройках. Текстовые сообщения также принимаются от имени самой настроенной группы — для анонимного администратора. В личных сообщениях бот не работает.
+Бот объединяет работу с аккаунтом FunPay в одной Telegram-супергруппе с темами. Управлять им может владелец, указанный в настройках. Текстовые сообщения также принимаются от имени самой настроенной группы — для анонимного администратора. При сбое авторизации FunPay владелец может восстановить доступ через `/golden_key` в личном чате с ботом.
 
 ## Возможности
 

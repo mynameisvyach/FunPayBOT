@@ -28,9 +28,10 @@ from .telegram import Telegram
 
 async def live(cfg, state):
     from .app import App
+    from .auth_recovery import AuthRecovery
     from .funpay import FunPayClient
 
-    cfg.validate(telegram=True)
+    cfg.validate(telegram=True, allow_missing_key=True)
     tg = Telegram(cfg)
     fp = FunPayClient(cfg)
     app = App(cfg, state, tg, fp)
@@ -46,7 +47,41 @@ async def live(cfg, state):
         from .telegram_profile import reset_profile
 
         await reset_profile(tg.bot, cfg, state, app.group)
-        await fp.start()
+        if state.d.get("identity", {}).get("bot_id", me.id) != me.id:
+            raise ValueError("state.json принадлежит другому боту")
+        while True:
+            recovery = AuthRecovery(app, me.username)
+            try:
+                return await run_session(app, me, recovery)
+            except Exception as error:
+                if not fp.auth_failed:
+                    raise
+                LOG.warning("FunPay на паузе, Telegram доступен (%s)", type(error).__name__)
+            finally:
+                if fp.account is not None:
+                    fp.account.session.close()
+            await recovery.wait()
+            try:
+                recovery.refresh_config()
+            except (OSError, ValueError):
+                LOG.warning("Не удалось перечитать настройки FunPay, оставлены прежние")
+            fp = FunPayClient(cfg)
+            app = App(cfg, state, tg, fp)
+    finally:
+        await tg.bot.session.close()
+        LOG.info("Бот остановлен")
+
+
+async def run_session(app, me, recovery):
+    fp, cfg, state, tg = app.fp, app.cfg, app.state, app.tg
+    try:
+        try:
+            await fp.start()
+        except Exception:
+            # A temporary connection error during a reconnect must not drop Telegram.
+            if state.d.get("auth_alert_sent"):
+                fp.auth_failed = True
+            raise
         identity = {
             "bot_id": me.id,
             "account_id": getattr(getattr(fp, "account", None), "id", None),
@@ -56,6 +91,8 @@ async def live(cfg, state):
         state.d["identity"] = identity
         preference = state.d.get("funpay_presence")
         await app.check_presence(preference if type(preference) is bool else None)
+        if fp.auth_failed:
+            raise RuntimeError("Нужна авторизация FunPay")
         cleaned = state.cleanup_startup()
         if cleaned:
             LOG.info("Служебное состояние очищено: записей=%s", cleaned)
@@ -69,6 +106,15 @@ async def live(cfg, state):
         await app.boot()
         if app.restart_requested:
             return True
+        if fp.auth_failed:
+            raise RuntimeError("Нужна авторизация FunPay")
+        if state.d.get("auth_alert_sent"):
+            try:
+                await recovery.notice("✅ Подключение к FunPay восстановлено.")
+            except Exception as error:
+                LOG.warning("Не удалось сообщить о подключении (%s)", type(error).__name__)
+            state.d.pop("auth_alert_sent", None)
+            state.save()
         LOG.info("Готов к работе")
         from .logging_setup import start_banner_animation
 
@@ -77,7 +123,7 @@ async def live(cfg, state):
         async def poll_fp():
             previous_online = None
             last_offline_log = 0
-            while not app.restart_requested:
+            while not app.restart_requested and not fp.auth_failed:
                 try:
                     online = cfg.flag("SellerStatus", "online")
                     if online != previous_online:
@@ -101,7 +147,7 @@ async def live(cfg, state):
                             app.counts["errors"] += 1
                             LOG.exception("Ошибка опроса FunPay")
                         async with app.lock:
-                            if app.restart_requested:
+                            if app.restart_requested or fp.auth_failed:
                                 return
                             for event in events:
                                 if event["kind"] == "baseline":
@@ -117,6 +163,8 @@ async def live(cfg, state):
                                 key=lambda pair: pair[1].get("kind") == "paid_card",
                             )
                             for key, event in pending:
+                                if fp.auth_failed:
+                                    return
                                 if event.get("due", 0) > time.time():
                                     continue
                                 if event.get("kind") == "paid_card":
@@ -144,7 +192,7 @@ async def live(cfg, state):
                 await asyncio.sleep(cfg.number("FunPay", "poll_seconds", 6))
 
         async def scheduler():
-            while not app.restart_requested:
+            while not app.restart_requested and not fp.auth_failed:
                 try:
                     await app.tick()
                 except Exception as e:
@@ -163,7 +211,7 @@ async def live(cfg, state):
         ]
         try:
             # Explicit cursor persistence; process updates sequentially, never run user handlers concurrently.
-            while not app.restart_requested:
+            while not app.restart_requested and not fp.auth_failed:
                 try:
                     updates = await tg.bot.get_updates(
                         offset=state.d["tg_offset"],
@@ -171,6 +219,8 @@ async def live(cfg, state):
                         allowed_updates=["message", "callback_query"],
                     )
                     for update in updates:
+                        if fp.auth_failed:
+                            break
                         try:
                             await app.ingest_update(update)
                         except Exception as e:
@@ -190,12 +240,12 @@ async def live(cfg, state):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            for plugin in list(app.plugins.values()):
-                if hasattr(plugin, "stop"):
-                    await plugin.stop()
+        if fp.auth_failed:
+            raise RuntimeError("Нужна авторизация FunPay")
     finally:
-        await tg.bot.session.close()
-        LOG.info("Бот остановлен")
+        for plugin in list(app.plugins.values()):
+            if hasattr(plugin, "stop"):
+                await plugin.stop()
     return app.restart_requested
 
 
@@ -611,9 +661,11 @@ def main():
         configure_plugin(cfg, args.plugin_setup)
         return
     issues = configuration_issues(cfg)
+    if not args.install:
+        issues = [i for i in issues if i.get("label") != "FunPay.golden_key"]
     if args.install or issues:
         installer(cfg, issues)
-    cfg.validate(telegram=True)
+    cfg.validate(telegram=True, allow_missing_key=not args.install)
     install_api()
     if args.install and args.config.resolve() == (ROOT / "config.json").resolve():
         from .service import install_service
