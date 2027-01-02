@@ -117,6 +117,9 @@ class UpdatesMixin:
         if not call:
             command = message.get("text", "").split(" ", 1)[0].split("@", 1)[0]
             name = command[1:] if command.startswith("/") else ""
+            if name == "retry":
+                # A stale menu must never forward /retry to a buyer or a plugin.
+                return
             if name in ("backup", "proxy", "golden_key", "restart"):
                 await self.service_command(name, sender["id"])
                 return

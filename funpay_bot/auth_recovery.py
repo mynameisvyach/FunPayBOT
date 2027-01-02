@@ -107,6 +107,10 @@ class AuthRecovery:
         deadline = time.monotonic() + 300
         while True:
             try:
+                await self.app.sync_commands(recovery=True)
+            except Exception as error:
+                LOG.warning("Меню восстановления недоступно (%s)", type(error).__name__)
+            try:
                 await self.alert()
             except Exception as error:
                 LOG.warning("Не удалось предупредить об авторизации (%s)", type(error).__name__)

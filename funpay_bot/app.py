@@ -339,32 +339,36 @@ class App(
             self.state.save()
         await self.sync_commands()
 
-    async def sync_commands(self):
+    async def sync_commands(self, *, recovery=False):
         from aiogram.exceptions import TelegramRetryAfter
         from aiogram.types import BotCommand, BotCommandScopeChat
 
-        commands = [
-            BotCommand(command="menu", description="Главное меню"),
-            BotCommand(
-                command="backup", description="Загрузить / выгрузить резервную копию"
-            ),
-        ]
-        commands += [
-            BotCommand(command=n, description=d)
-            for n, d in [
+        deferred = self.state.d.get("telegram_profile_retry", {})
+        pending = [deferred[k] for k in ("get_my_commands", "delete_my_commands") if k in deferred]
+        if pending and max(pending) <= time.time():
+            from .telegram_profile import reset_profile
+
+            await reset_profile(self.tg.bot, self.cfg, self.state, self.group, commands_only=True)
+        if recovery:
+            entries = [
+                ("golden_key", "Восстановить доступ к FunPay"),
+                ("retry", "Повторить подключение к FunPay"),
+            ]
+        else:
+            entries = [
+                ("menu", "Главное меню"),
+                ("backup", "Загрузить / выгрузить резервную копию"),
                 ("lots", "Менеджер лотов"),
                 ("proxy", "Прокси Telegram и FunPay"),
                 ("golden_key", "Сменить golden_key"),
                 ("restart", "Перезапустить бота"),
             ]
-        ]
-        commands += [
-            BotCommand(
-                command=name,
-                description=("Открыть " + getattr(plugin, "TITLE", name))[:256],
+            reserved = {name for name, _ in entries} | {"retry"}
+            entries.extend(
+                (name, ("Открыть " + getattr(plugin, "TITLE", name))[:256])
+                for name, plugin in sorted(self.plugins.items()) if name not in reserved
             )
-            for name, plugin in sorted(self.plugins.items())
-        ]
+        commands = [BotCommand(command=name, description=label) for name, label in entries]
         signature = hashlib.sha256(
             json.dumps(
                 {
@@ -385,9 +389,10 @@ class App(
         ):
             return
         try:
-            await self.tg.bot.set_my_commands(
-                commands, scope=BotCommandScopeChat(chat_id=self.group)
-            )
+            scope = BotCommandScopeChat(chat_id=self.group)
+            if previous.get("signature"):
+                await self.tg.bot.delete_my_commands(scope=scope)
+            await self.tg.bot.set_my_commands(commands, scope=scope)
         except TelegramRetryAfter as error:
             synced[scope_key] = {"retry_at": time.time() + error.retry_after + 1}
             LOG.warning(

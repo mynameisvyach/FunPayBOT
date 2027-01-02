@@ -115,9 +115,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("funpay_bot.telegram_profile.reset_profile", new=AsyncMock()))
         self.enterContext(patch.object(FunPayClient, "start", start))
         self.enterContext(patch.object(App, "ingest_update", stop))
-        for name in ("check_presence", "boot", "topic", "say"):
+        for name in ("check_presence", "boot", "topic", "say", "sync_commands"):
             self.enterContext(patch.object(App, name, new=AsyncMock()))
         self.assertTrue(await asyncio.wait_for(bootstrap.live(self.cfg, self.state), 3))
+        App.sync_commands.assert_awaited_once_with(recovery=True)
         self.assertEqual(len(sessions), 2)
         self.assertEqual(self.state.d["tg_offset"], 13)
         self.assertNotIn("auth_alert_sent", self.state.d)
@@ -162,3 +163,55 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.fp.auth_failed)
         self.bot.session.close.assert_not_called()
         self.app.tick.assert_not_awaited()
+
+    async def test_stale_retry_never_reaches_buyer(self):
+        self.state.d["topics"]["chat:4"] = 42
+        self.app.telegram_to_funpay = AsyncMock()
+        update = self.msg("/retry@my_bot", group=True)
+        update["message"]["message_thread_id"] = 42
+        await self.app.update(update)
+        self.app.telegram_to_funpay.assert_not_awaited()
+
+    async def test_group_only_commands_and_cleanup(self):
+        try:
+            import aiogram
+        except ImportError:
+            self.skipTest("Установите aiogram для проверки областей команд")
+        from funpay_bot.telegram_profile import reset_profile
+
+        bot = self.bot
+        changes = []
+
+        async def profile_call(method, **kw):
+            if method == bot.get_my_commands:
+                return ["fpc"]
+            if method == bot.delete_my_commands:
+                changes.append((kw["scope"].type, kw["language_code"]))
+            return Obj(name="", description="", short_description="")
+
+        for name in ("get_my_commands", "delete_my_commands", "get_my_name", "set_my_name",
+                     "get_my_description", "set_my_description", "get_my_short_description",
+                     "set_my_short_description"):
+            getattr(bot, name).__name__ = name
+
+        self.app.plugins = {"useful": Obj(TITLE="Пример"), "retry": Obj(TITLE="Конфликт")}
+        await self.app.sync_commands()
+        bot.reset_mock()
+        with patch("funpay_bot.telegram_profile.profile_call", profile_call):
+            await reset_profile(bot, self.cfg, self.state, -1)
+        self.assertEqual(len(changes), 32)
+        self.assertEqual({lang for _, lang in changes}, {"", "ru", "en", "uk"})
+        self.assertIn(("chat_member", "ru"), changes)
+        self.assertIn(("all_private_chats", ""), changes)
+        await self.app.sync_commands()
+        await self.app.sync_commands(recovery=True)
+        await self.app.sync_commands(recovery=True)
+        await self.app.sync_commands()
+        menus = []
+        for call in bot.set_my_commands.await_args_list:
+            scope = call.kwargs["scope"]
+            self.assertEqual((scope.type, scope.chat_id), ("chat", -1))
+            menus.append([item.command for item in call.args[0]])
+        expected = ["menu", "backup", "lots", "proxy", "golden_key", "restart", "useful"]
+        self.assertEqual(menus, [expected, ["golden_key", "retry"], expected])
+        self.assertEqual(bot.delete_my_commands.await_count, 2)

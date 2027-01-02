@@ -46,9 +46,9 @@ async def live(cfg, state):
             raise ValueError("Боту нужны права администратора с управлением темами")
         from .telegram_profile import reset_profile
 
-        await reset_profile(tg.bot, cfg, state, app.group)
         if state.d.get("identity", {}).get("bot_id", me.id) != me.id:
             raise ValueError("state.json принадлежит другому боту")
+        await reset_profile(tg.bot, cfg, state, app.group)
         while True:
             recovery = AuthRecovery(app, me.username)
             try:

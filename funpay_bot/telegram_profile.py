@@ -21,7 +21,7 @@ async def profile_call(method, **kwargs):
             await asyncio.sleep(2**attempt)
 
 
-async def reset_profile(bot, cfg, state, group_id):
+async def reset_profile(bot, cfg, state, group_id, *, commands_only=False):
     """Исправляет старое оформление и меню, откладывая недоступные изменения."""
     from aiogram.exceptions import (
         TelegramAPIError,
@@ -114,10 +114,16 @@ async def reset_profile(bot, cfg, state, group_id):
         BotCommandScopeChat(chat_id=cfg.owner_id),
     )
     LOG.debug("Проверяю команды, имя и описание Telegram-бота")
-    # Общий вариант тоже русский; других языков интерфейса нет.
+    # A previous installation or BotFather may have changed even an empty menu.
+    if not commands_only:
+        state.d.pop("command_sync", None)
+        state.save()
     for scope in scopes:
         missing_private = scope.type == "chat" and scope.chat_id == cfg.owner_id
-        for language in ("", "ru"):
+        for language in ("", "ru", "en", "uk"):
+            if commands_only and scope.type == "chat" and scope.chat_id == group_id and not language:
+                # The current group menu has already been replaced by sync_commands.
+                continue
             commands = await optional(
                 bot.get_my_commands,
                 scope=scope,
@@ -126,16 +132,14 @@ async def reset_profile(bot, cfg, state, group_id):
             )
             if commands is unavailable or not commands:
                 continue
-            if scope.type == "chat" and scope.chat_id == group_id and not language:
-                # После удаления актуальное меню обязательно регистрируется заново.
-                state.d.pop("command_sync", None)
-                state.save()
             await optional(
                 bot.delete_my_commands,
                 scope=scope,
                 language_code=language,
                 missing_private=missing_private,
             )
+    if commands_only:
+        return
     fields = (
         (bot.get_my_name, bot.set_my_name, "name", BOT_NAME),
         (bot.get_my_description, bot.set_my_description, "description", description),
