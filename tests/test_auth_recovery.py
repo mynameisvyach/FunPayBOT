@@ -31,6 +31,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         cfg.set("FunPay", "user_agent", "test")
         self.state = State(root / "data/state.json")
         self.state.d["identity"] = {"bot_id": 8, "account_id": 22}
+        self.state.d["topics"]["main"] = 42
         self.bot = AsyncMock()
         self.tg = Obj(bot=self.bot, call=AsyncMock())
         self.fp = FunPayClient(cfg)
@@ -40,23 +41,72 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.recovery = AuthRecovery(self.app, "testbot")
 
     @staticmethod
-    def msg(text, uid=1, group=False):
+    def msg(text, uid=1, group=True):
         chat = {"type": "supergroup", "id": -1} if group else {"type": "private", "id": uid}
-        return {"message": {"chat": chat, "from": {"id": uid}, "message_id": 56, "text": text}}
+        return {"message": {"chat": chat, "from": {"id": uid}, "message_id": 56, "message_thread_id": 42, "text": text}}
 
-    async def test_only_owner_and_private_input(self):
+    async def test_recovery_only_in_main_topic(self):
         self.fp.check_proxy = AsyncMock()
         await self.recovery.handle(self.msg("/golden_key", uid=2))
-        await self.recovery.handle(self.msg("C"*32))
-        await self.recovery.handle(self.msg("/golden_key"))
-        await self.recovery.handle(self.msg("C"*32, group=True))
+        await self.recovery.handle(self.msg("/golden_key@anotherbot"))
+        self.app.say.assert_not_awaited()
+        await self.recovery.handle(self.msg("/golden_key@testbot"))
+        wrong_topic = self.msg("C"*32)
+        wrong_topic["message"]["message_thread_id"] = 99
+        await self.recovery.handle(wrong_topic)
+        await self.recovery.handle(self.msg("C"*32, group=False))
         await self.recovery.handle(self.msg("C"*32, uid=2))
         self.fp.check_proxy.assert_not_called()
         self.assertTrue(await self.recovery.handle(self.msg("C"*32)))
-        self.bot.delete_message.assert_awaited_once_with(1, 56)
+        self.bot.delete_message.assert_awaited_once_with(-1, 56)
         self.fp.check_proxy.assert_awaited_once_with("", key="C"*32, expected=22)
         self.assertEqual(Config(self.cfg.path).get("FunPay", "golden_key"), "C"*32)
-        self.assertNotIn("C"*32, str(self.bot.send_message.await_args_list))
+        self.assertNotIn("C"*32, str(self.app.say.await_args_list))
+        self.bot.send_message.assert_not_called()
+
+    async def test_anonymous_group_recovery(self):
+        self.fp.check_proxy = AsyncMock()
+        for text in ("/golden_key@testbot", "D"*32):
+            msg = self.msg(text)
+            msg["message"]["from"] = {"id": 99, "is_bot": True}
+            msg["message"]["sender_chat"] = msg["message"]["chat"]
+            retry = await self.recovery.handle(msg)
+        self.assertTrue(retry)
+        self.fp.check_proxy.assert_awaited_once()
+        self.bot.delete_message.assert_awaited_once_with(-1, 56)
+
+    async def test_private_chat_is_silent_in_both_modes(self):
+        for uid in (1, 2):
+            for text in ("/start", "/menu", "/golden_key", "/retry", "/cancel", "C"*32):
+                msg = self.msg(text, uid=uid, group=False)
+                await self.app.update(msg)
+                self.assertFalse(await self.recovery.handle(msg))
+            callback = {"callback_query": {"message": msg["message"], "id": "test",
+                                            "from": {"id": uid}, "data": "menu:main"}}
+            await self.app.update(callback)
+            self.assertFalse(await self.recovery.handle(callback))
+        self.assertEqual(self.recovery.expires, 0)
+        self.app.say.assert_not_awaited()
+        self.tg.call.assert_not_called()
+        self.assertFalse(self.bot.mock_calls)
+
+    async def test_skip_private_payload_before_dispatch(self):
+        msg = Obj(chat=Obj(type="private", id=1))
+        for callback in (None, Obj(message=msg)):
+            update = Obj(message=msg, callback_query=callback, model_dump=Mock())
+            await self.app.ingest_update(update)
+            update.model_dump.assert_not_called()
+
+    async def test_failed_group_notice_never_goes_to_private_chat(self):
+        self.state.d["auth_alert_sent"] = True
+        self.app.say.side_effect = RuntimeError()
+        with self.assertRaises(RuntimeError):
+            await self.recovery.alert()
+        self.bot.send_message.assert_not_called()
+        self.app.say.side_effect = None
+        await self.recovery.alert()
+        self.assertEqual(self.state.d["auth_alert_sent"], "group")
+        self.assertNotIn("личн", self.app.say.await_args.args[1])
 
     async def test_wrong_account_and_expired_input(self):
         account = Mock(id=33)
@@ -94,7 +144,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         bot.get_chat.return_value = Obj(is_forum=True)
         bot.get_me.return_value = Obj(id=8, username="testbot")
         bot.get_chat_member.return_value = Obj(status="administrator", can_manage_topics=True)
-        retry = Obj(update_id=11, model_dump=lambda **kw: self.msg("/retry"))
+        retry = Obj(update_id=11, callback_query=None, message=Obj(chat=Obj(id=-1, type="supergroup")),
+                    model_dump=lambda **kw: self.msg("/retry"))
         finish = Obj(update_id=12)
         bot.get_updates.side_effect = [[retry], [finish]]
         sessions = []
@@ -122,7 +173,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sessions), 2)
         self.assertEqual(self.state.d["tg_offset"], 13)
         self.assertNotIn("auth_alert_sent", self.state.d)
-        self.assertEqual(App.say.await_count, 2)
+        self.assertEqual(App.say.await_count, 3)
+        self.assertTrue(all(c.args[0] == "main" for c in App.say.await_args_list))
+        bot.send_message.assert_not_called()
         self.assertIn("восстановлено", App.say.await_args.args[1])
         bot.session.close.assert_awaited_once()
 
@@ -165,10 +218,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.app.tick.assert_not_awaited()
 
     async def test_stale_retry_never_reaches_buyer(self):
-        self.state.d["topics"]["chat:4"] = 42
+        self.state.d["topics"]["chat:4"] = 43
         self.app.telegram_to_funpay = AsyncMock()
         update = self.msg("/retry@my_bot", group=True)
-        update["message"]["message_thread_id"] = 42
+        update["message"]["message_thread_id"] = 43
         await self.app.update(update)
         self.app.telegram_to_funpay.assert_not_awaited()
 

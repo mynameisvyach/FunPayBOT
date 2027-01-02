@@ -90,8 +90,17 @@ class UpdatesMixin:
             None,
         )
 
+    def group_update(self, update):
+        """Discard private messages and callbacks before reading their content."""
+        call = update.callback_query
+        message = call.message if call else update.message
+        if not message or message.chat.id != self.group or message.chat.type != "supergroup":
+            return None
+        return update.model_dump(exclude_none=True, by_alias=True)
+
     async def ingest_update(self, update):
-        await self.update(update.model_dump(exclude_none=True, by_alias=True))
+        if payload := self.group_update(update):
+            await self.update(payload)
 
     async def update(self, update):
         call = update.get("callback_query")
